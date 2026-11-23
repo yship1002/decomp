@@ -1,42 +1,63 @@
 ###############################################################################
-# Flowsheet Decomposition: Three ED Units in Series with Recycle
+# Flowsheet Decomposition: Three ED Units in Series with Recycle  (V3, no CP)
 #
 # Description:
-#   This flowsheet script models three electrodialysis (ED) units in series
-#   with recycle streams, broken into a decomposed formulation suitable for
-#   branch-and-bound optimization. The first-stage variables are only the
-#   copies of the broken connecting streams (3, 5, 6, 8). The second-stage
-#   variables are the unit-local decision and outlet variables for each ED unit.
+#   Same flowsheet and same unit physics as flowsheet3EDMolFlowV2NoCP.py
+#   (no concentration polarization: Donnan, diffusion and osmosis use the bulk
+#   average concentrations), written in the same style. The equations are
+#   reformulated so BARON can relax them well:
+#     - intermediate quantities are Vars with their own short constraints
+#       (pyo.Expression gets copied into every constraint that uses it)
+#     - inlet concentration: concIn * flowIn = molNIn  (no molN / flow division)
+#     - inlet solute in component balances: flowInConc * concIn = flowSplit * molNIn / numCells
+#     - outlet solute nOut = flowOut * concOut is a Var, so the linking
+#       constraints (molNStream / molWStream) are linear
+#     - Donnan in log form (no exp)
+#     - current density and membrane area are Vars
+#     - pumping cost: Re cancels in the concentrate term, see opex2 section
+#     - no mutable Params (they crash the BAR writer in second-stage constraints)
+#     - finite bounds on every variable (derived from the other bounds and the
+#       model equations, so they cut nothing feasible)
+#     - overall N and water balances (stream 2 + stream 7 = feed) in first stage
+#
+# BUG FIXED (changes the model):
+#   In the V2 no-CP file memLength was never used: every area was
+#   memWidth * memWidth and the pressure drop used memWidth as the channel
+#   length. Here area = memLength * memWidth and the pressure drop uses memLength.
+#   The pressure drop keeps the velocity (Darcy) form of the no-CP file:
+#     presDrop = rho * f * L * u**2 / (4 * delta),  u = 0.5 * (Fout + Fin) / (W * delta)
+#
+# CHANGES THAT ALTER THE FEASIBLE SET (on purpose):
+#   A. conConcUBStream*: the V2 version
+#        molN*(rho - 40000*MW_N) - 40000*molW*MW_H2O <= 0
+#      means conc <= 40000 mol/m3 (560,000 mg-N/L), not 40000 mg-N/L.
+#      Here it is conc <= 40000 mg-N/L.
+#   B. conPurityED1 / conPurityED3: V2 counted mg-N per kg of water, which is not the
+#      concentration used everywhere else (mol per m3 of solution). At the V2 optimum the
+#      product was 29,126 mg-N/L, not 30,000. Now exact, same linear form as the caps.
+#   C. conAspectRatio: memWidth <= memLength. Without CP nothing penalizes wide, slow
+#      channels, and V2 solutions sat at memWidth = 10 m with lengths of 1-35 cm.
+#      An optional minimum-velocity constraint is included, commented out.
+#   D. conTonsN: N recovered in the product (stream 7) over the plant life is fixed at
+#      pm.tonsNTarget (500 t, as in 3ED_Flowsheet.py). With a total-cost objective and no
+#      recovery target, recovery just sat wherever the stream 2 purity spec allowed.
+#      $/ton-N = objective / tonsNTarget.
+#
+# SCALING (exact, does not change the model):
+#   V2-style coefficients ranged from 1e-17 (opex2) to 1e6 (conc caps). BARON closed the
+#   root gap on points that were not optimal (a cheaper feasible point existed), which
+#   points at bound tightening on these constraints. Now:
+#     - pumping costs are Vars in $ (opex2Conc, opex2Dil) and the channel thickness enters
+#       the pumping constraints as (1000*thickness) in mm, so coefficients are O(0.1-10)
+#     - conFluxIonsTotal / conFluxWaterTotal divided through by their scale factors
+#     - first-stage concentration and purity constraints divided by rho
 #
 # Flowsheet Topology:
-#   Feed (1) → ED1 → Stream 2 (dilute outlet / treated discharge)
-#                    ↓ Stream 3 (concentrate) → ED2 → Stream 5 (concentrate) → ED3 → Stream 7 (concentrate product)
-#                                           ↑ Stream 6 (dilute from ED2 to recycle into ED1)
-#                                           ↓ Stream 8 (dilute from ED3 back to ED2)
-#
-# Broken Streams (First-Stage Interface Variables):
-#   Stream 3: ED1 concentrate outlet → ED2 inlet (flow_S3 and conc_S3)
-#   Stream 5: ED2 concentrate outlet → ED3 inlet (flow_S5 and conc_S5)
-#   Stream 6: ED2 dilute outlet → ED1 recycle (flow_S6 and conc_S6)
-#   Stream 8: ED3 dilute → ED2 recycle (flow_S8 and conc_S8)
-#
-# Second-Stage Variables (Unit-Local):
-#   For each unit i (1, 2, 3):
-#     - Membrane design: memLength[i], memWidth[i]
-#     - Operating: I[i] (current), flowSplit[i]
-#     - Outlet concentrations: concOutDilute[i], concOutConcentrate[i]
-#     - Outlet flows: flowOutDilute[i], flowOutConcentrate[i]
-#     - Voltage and resistance: voltCellPair[i], resConcentrate[i], resDilute[i]
-#     - Cost terms: capex[i], opex1[i], opex2[i]
-#
-# Constraints:
-#   - Unit-local ED equations: mass balance, component balance, voltage, etc.
-#   - Linking constraints: connect broken-stream copies to unit outlets
-#   - Recycle consistency: enforce balance on recycle loops
-#
-# Objective:
-#   Minimize total cost across all three units.
-#
+#   Feed (1) -> ED1 -> Stream 2 (dilute outlet / treated discharge)
+#                    Stream 3 (concentrate) -> Mixer2 -> Stream 4 -> ED2
+#   ED2 -> Stream 5 (concentrate) -> ED3 -> Stream 7 (concentrate product)
+#   ED2 -> Stream 6 (dilute, recycle to Mixer1)
+#   ED3 -> Stream 8 (dilute, recycle to Mixer2)
 ###############################################################################
 from ...main import StoModelBuilder
 import pyomo.environ as pyo
@@ -47,19 +68,14 @@ import numpy as np
 ###############################################################################
 
 def const_model(returnPyomoModel: bool = False):
-    """
-    Build the three-unit ED flowsheet with first-stage broken-stream
-    interface variables and second-stage unit-local variables/equations.
-    """
-    
+
     pm = pyo.ConcreteModel()
-    # For each unit (1, 2, 3), define a subdictionary of variables
     pm.units = pyo.Set(initialize=[1, 2, 3])
 
     # =========================================================================
-    # PARAMETERS: Shared physical/operational parameters
+    # PARAMETERS (none of them mutable)
     # =========================================================================
-    
+
     pm.numCells          = pyo.Param(initialize=500)
     pm.daysOperation     = pyo.Param(initialize=7 * 365)
     pm.Rg                = pyo.Param(initialize=8.314)
@@ -88,7 +104,7 @@ def const_model(returnPyomoModel: bool = False):
     pm.densityH2OGM3     = pyo.Param(initialize = 1000 * 1000)   # g/m3
     pm.densityManure     = pyo.Param(initialize=1000)
     pm.viscosityManure   = pyo.Param(initialize=1e-3)
-    pm.waterTransNumber  = pyo.Param(initialize=6 + 8, mutable=True)
+    pm.waterTransNumber  = pyo.Param(initialize=6 + 8 + 2)   # was mutable=True in V2
     pm.osmoticCoeff      = pyo.Param(initialize=1)
     pm.resBlank          = pyo.Param(initialize=2.5e-5)
     pm.resCEM            = pyo.Param(initialize=2.5e-4)
@@ -96,294 +112,265 @@ def const_model(returnPyomoModel: bool = False):
     pm.conducConcentrate = pyo.Param(initialize=149.6e-4)
     pm.conducDilute      = pyo.Param(initialize=149.6e-4)
     pm.costElec          = pyo.Param(initialize=0.08147)
-    # Original (old) scaling defaults commented out
-    # pm.scaleFacFlow       = pyo.Param(pm.units,mutable=True)
-    # for i in pm.units:
-    #     pm.scaleFacFlow[i] = 192555 / (1000 * 24 * 60 * 60)
-    # pm.scaleFacConc       = pyo.Param(pm.units,initialize={1: 1366 / pm.molweightN, 2: 1366 / pm.molweightN, 3: 1366 / pm.molweightN}, mutable=True)
 
-    # Tuned uniform scaling
+    # Tuned uniform scaling (was mutable=True in V2)
     # - scaleFacFlow: ~5.388e-06 m3/s per cell
     # - scaleFacConc: ~3.967e+02 mol/m3
-    pm.scaleFacFlow = pyo.Param(pm.units, mutable=True, initialize={1: 5.388e-06, 2: 5.388e-06, 3: 5.388e-06})
-    pm.scaleFacConc = pyo.Param(pm.units, mutable=True, initialize={1: 3.967e+02, 2: 3.967e+02, 3: 3.967e+02})
-    
+    pm.scaleFacFlow = pyo.Param(pm.units, initialize={1: 5.388e-06, 2: 5.388e-06, 3: 5.388e-06})
+    pm.scaleFacConc = pyo.Param(pm.units, initialize={1: 3.967e+02, 2: 3.967e+02, 3: 3.967e+02})
+
     # =========================================================================
     # FIRST-STAGE VARIABLES
     # =========================================================================
-    
-    # stream Feed: Flowsheet inlet feed → ED1 inlet (defined as parameter since it's fixed)
-    pm.flowFeed = pyo.Param(initialize=192555 / (1000 * 24 * 60 * 60), mutable=True)   # units: m3/s
-    pm.concFeed = pyo.Param(initialize= 1366, mutable=True)                            # units: mg-N/L
-    
-    pm.molNFeed = pyo.Expression(expr = pm.flowFeed * pm.concFeed/pm.molweightN)                # units: mol/s
-    pm.molWFeed = pyo.Expression(expr = pm.flowFeed * (pm.densityH2OGM3 - pm.concFeed)/pm.molweightH2OgMol)            # units: mol/s
-    
+
+    # stream Feed: Flowsheet inlet feed -> ED1 inlet (fixed, was mutable=True in V2)
+    pm.flowFeed = pyo.Param(initialize=192555 / (1000 * 24 * 60 * 60))   # units: m3/s
+    pm.concFeed = pyo.Param(initialize= 1366)                            # units: mg-N/L
+
+    # N recovered in the product over the plant life (see note D)
+    pm.tonsNTarget = pyo.Param(initialize=500)   # tonnes N over daysOperation
+
+    pm.molNFeed = pyo.Expression(expr = pm.flowFeed * pm.concFeed/pm.molweightN)                                  # units: mol/s  (= 0.21735)
+    pm.molWFeed = pyo.Expression(expr = pm.flowFeed * (pm.densityH2OGM3 - pm.concFeed)/pm.molweightH2OgMol)     # units: mol/s  (= 123.54)
+
     # all flowsheet level molar flows (mol x Stream x) have units of mol/s
-    # stream 1: Mixer1 (feed + recycle from ED1) → ED1 inlet (defined as variables in first stage)
-    pm.molNStream1 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 10), initialize=10)
-    pm.molWStream1 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 500), initialize=1)
+    # stream 1: Mixer1 (feed + recycle from ED2) -> ED1 inlet
+    pm.molNStream1 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 10), initialize=0.22)
+    pm.molWStream1 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 500), initialize=123.5)
 
-    # stream 2: ED1 concentrate outlet → concentrate discard (defined as variables in first stage)
-    pm.molNStream2 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 10), initialize=10)
-    pm.molWStream2 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 500), initialize=1)
+    # stream 2: ED1 dilute outlet -> discharge
+    # bounds from the overall balance molNStream2 + molNStream7 = molNFeed (same for W)
+    pm.molNStream2 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 0.2174), initialize=0.2)
+    pm.molWStream2 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 123.6), initialize=120)
 
-    # Stream 3: ED1 dilute outlet → ED2 inlet
-    pm.molNStream3 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 10), initialize=10)
-    pm.molWStream3 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 500), initialize=1)
+    # Stream 3: ED1 concentrate outlet -> Mixer2
+    pm.molNStream3 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 10), initialize=0.22)
+    pm.molWStream3 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 500), initialize=10)
 
-    # stream 4: Mixer2 (concentrate from ED1 + recycle from ED2) → ED2 inlet (defined as variables in first stage)
-    pm.molNStream4 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 10), initialize=10)
-    pm.molWStream4 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 500), initialize=1)
-    
-    # Stream 5: ED2 dilute outlet → ED3 inlet
-    pm.molNStream5 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 10), initialize=10)
-    pm.molWStream5 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 500), initialize=1)
-    
-    # Stream 6: ED2 concentrate → ED1 recycle
-    pm.molNStream6 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 10), initialize=1)
+    # stream 4: Mixer2 (concentrate from ED1 + recycle from ED3) -> ED2 inlet
+    pm.molNStream4 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 10), initialize=0.22)
+    pm.molWStream4 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 500), initialize=10)
+
+    # Stream 5: ED2 concentrate outlet -> ED3 inlet
+    pm.molNStream5 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 10), initialize=0.22)
+    pm.molWStream5 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 500), initialize=5)
+
+    # Stream 6: ED2 dilute -> ED1 recycle
+    pm.molNStream6 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 10), initialize=0.01)
     pm.molWStream6 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 500), initialize=1)
 
-    # stream 7: ED3 concentrate outlet → flowsheet product (defined as variables in first stage)
-    pm.molNStream7 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 10), initialize=10)
-    pm.molWStream7 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 500), initialize=1)
-    
-    # Stream 8: ED3 dilute → ED2 recycle
-    pm.molNStream8 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 10), initialize=1)
+    # stream 7: ED3 concentrate outlet -> flowsheet product
+    # bounds from the overall balance
+    pm.molNStream7 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 0.2174), initialize=0.02)
+    pm.molWStream7 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 123.6), initialize=1)
+
+    # Stream 8: ED3 dilute -> ED2 recycle
+    pm.molNStream8 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 10), initialize=0.01)
     pm.molWStream8 = pyo.Var(within=pyo.NonNegativeReals, bounds=(1e-5, 500), initialize=1)
 
     # =========================================================================
     # FIRST-STAGE CONSTRAINTS
     # =========================================================================
 
-    # Mixer 1: Feed + ED1 Dilute Recycle → ED1 Inlet
+    # Mixer 1: Feed + ED2 Dilute Recycle -> ED1 Inlet
     pm.conMolNMixer1 = pyo.Constraint(expr = pm.molNStream1 - pm.molNFeed - pm.molNStream6 == 0)
     pm.conMolWMixer1 = pyo.Constraint(expr = pm.molWStream1 - pm.molWFeed - pm.molWStream6 == 0)
 
-    # Mixer 2: ED1 Concentrate + ED2 Dilute Recycle → ED2 Inlet
+    # Mixer 2: ED1 Concentrate + ED3 Dilute Recycle -> ED2 Inlet
     pm.conMolNMixer2 = pyo.Constraint(expr = pm.molNStream4 - pm.molNStream3 - pm.molNStream8 == 0)
     pm.conMolWMixer2 = pyo.Constraint(expr = pm.molWStream4 - pm.molWStream3 - pm.molWStream8 == 0)
 
-    # Purity targets on ED1 dilute outlet (Stream 2) and ED3 concentrate outlet (Stream 7).
-    # mg-N/L definition (assuming aqueous solution with 1 L ~ 1000 g water):
-    #   mgN/L = (molN * MW_N [g/mol]) / (molW * MW_H2O [g/mol]) * 1e6
-    # Rearranged to a linear constraint in (molN, molW):
-    #   molN <= Cmax * (MW_H2O / MW_N / 1e6) * molW
-    #   molN >= Cmin * (MW_H2O / MW_N / 1e6) * molW
+    # Overall balances: streams 2 and 7 are the only exits. Each ED unit conserves N and
+    # volume, so N and water moles are conserved too. Redundant, but they help the solver.
+    pm.conMolNOverall = pyo.Constraint(expr = pm.molNStream2 + pm.molNStream7 - pm.molNFeed == 0)
+    pm.conMolWOverall = pyo.Constraint(expr = pm.molWStream2 + pm.molWStream7 - pm.molWFeed == 0)
+
+    # Purity targets on ED1 dilute outlet (Stream 2) and ED3 concentrate outlet (Stream 7)  (see note B)
+    #   conc [mg-N/L] = molN * MW_N * rho / (molN * MW_N + molW * MW_H2O)      (rho in g/m3)
+    #   conc >= C  <=>  molN * (rho - C) - (C / MW_N) * molW * MW_H2O >= 0     (linear, exact)
+    # divided through by rho for scaling
     pm.conPurityED1 = pyo.Constraint(
-        expr=pm.molNStream2 <= 400 * (pm.molweightH2OgMol / pm.molweightN / 1e6) * pm.molWStream2
+        expr=pm.molNStream2 * (1 - 400 / pm.densityH2OGM3) - (400 / pm.molweightN / pm.densityH2OGM3) * pm.molWStream2 * pm.molweightH2OgMol <= 0
     )
     pm.conPurityED3 = pyo.Constraint(
-        expr=pm.molNStream7 >= 30000 * (pm.molweightH2OgMol / pm.molweightN / 1e6) * pm.molWStream7
+        expr=pm.molNStream7 * (1 - 30000 / pm.densityH2OGM3) - (30000 / pm.molweightN / pm.densityH2OGM3) * pm.molWStream7 * pm.molweightH2OgMol >= 0
     )
-    
-    # Extra constraints to cut off combinations of molar flowrates of N and W
-    # that result in infeasible concentrations (<0 and >40000 mg-N/L)
+
+    # Concentration caps: conc <= 40000 mg-N/L   (see note A), same form, divided by rho
     pm.conConcUBStream1 = pyo.Constraint(
-        expr=pm.molNStream1 * (pm.densityH2OGM3 - 40000 * pm.molweightN) - 40000 * pm.molWStream1 * pm.molweightH2OgMol <= 0 
+        expr=pm.molNStream1 * (1 - 40000 / pm.densityH2OGM3) - (40000 / pm.molweightN / pm.densityH2OGM3) * pm.molWStream1 * pm.molweightH2OgMol <= 0
     )
-
     pm.conConcUBStream2 = pyo.Constraint(
-        expr=pm.molNStream2 * (pm.densityH2OGM3 - 40000 * pm.molweightN) - 40000 * pm.molWStream2 * pm.molweightH2OgMol <= 0
+        expr=pm.molNStream2 * (1 - 40000 / pm.densityH2OGM3) - (40000 / pm.molweightN / pm.densityH2OGM3) * pm.molWStream2 * pm.molweightH2OgMol <= 0
     )
-
     pm.conConcUBStream3 = pyo.Constraint(
-        expr=pm.molNStream3 * (pm.densityH2OGM3 - 40000 * pm.molweightN) - 40000 * pm.molWStream3 * pm.molweightH2OgMol <= 0
+        expr=pm.molNStream3 * (1 - 40000 / pm.densityH2OGM3) - (40000 / pm.molweightN / pm.densityH2OGM3) * pm.molWStream3 * pm.molweightH2OgMol <= 0
     )
-
     pm.conConcUBStream4 = pyo.Constraint(
-        expr=pm.molNStream4 * (pm.densityH2OGM3 - 40000 * pm.molweightN) - 40000 * pm.molWStream4 * pm.molweightH2OgMol <= 0
+        expr=pm.molNStream4 * (1 - 40000 / pm.densityH2OGM3) - (40000 / pm.molweightN / pm.densityH2OGM3) * pm.molWStream4 * pm.molweightH2OgMol <= 0
     )
-
     pm.conConcUBStream5 = pyo.Constraint(
-        expr=pm.molNStream5 * (pm.densityH2OGM3 - 40000 * pm.molweightN) - 40000 * pm.molWStream5 * pm.molweightH2OgMol <= 0
+        expr=pm.molNStream5 * (1 - 40000 / pm.densityH2OGM3) - (40000 / pm.molweightN / pm.densityH2OGM3) * pm.molWStream5 * pm.molweightH2OgMol <= 0
     )
-
     pm.conConcUBStream6 = pyo.Constraint(
-        expr=pm.molNStream6 * (pm.densityH2OGM3 - 40000 * pm.molweightN) - 40000 * pm.molWStream6 * pm.molweightH2OgMol <= 0
+        expr=pm.molNStream6 * (1 - 40000 / pm.densityH2OGM3) - (40000 / pm.molweightN / pm.densityH2OGM3) * pm.molWStream6 * pm.molweightH2OgMol <= 0
     )
-
     pm.conConcUBStream7 = pyo.Constraint(
-        expr=pm.molNStream7 * (pm.densityH2OGM3 - 40000 * pm.molweightN) - 40000 * pm.molWStream7 * pm.molweightH2OgMol <= 0
+        expr=pm.molNStream7 * (1 - 40000 / pm.densityH2OGM3) - (40000 / pm.molweightN / pm.densityH2OGM3) * pm.molWStream7 * pm.molweightH2OgMol <= 0
     )
-
     pm.conConcUBStream8 = pyo.Constraint(
-        expr=pm.molNStream8 * (pm.densityH2OGM3 - 40000 * pm.molweightN) - 40000 * pm.molWStream8 * pm.molweightH2OgMol <= 0
+        expr=pm.molNStream8 * (1 - 40000 / pm.densityH2OGM3) - (40000 / pm.molweightN / pm.densityH2OGM3) * pm.molWStream8 * pm.molweightH2OgMol <= 0
     )
 
+    # N recovered in the product (see note D):  molN7 [mol/s] * MW_N * seconds of operation / 1e6 = tonnes
+    pm.conTonsN = pyo.Constraint(
+        expr=pm.molNStream7 * pm.molweightN * pm.daysOperation * 86400 / 1e6 - pm.tonsNTarget == 0
+    )
 
     # =========================================================================
     # SECOND-STAGE VARIABLES: Unit-Local ED Model Variables for Each Unit
     # =========================================================================
-    
+
     # Unit-local decision variables
-    pm.current       = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(1,200), initialize={1:20, 2:1, 3:35})
+    pm.current              = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(1, 200), initialize={1:20, 2:0.1, 3:35})
     pm.flowSplit            = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0, 1), initialize={1:0.85, 2:0.37, 3:0})
     pm.memLength            = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0.01, 10), initialize={1:0.96, 2:0.01, 3:1.3})
     pm.memWidth             = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0.01, 10), initialize={1:0.2, 2:0.11, 3:0.1})
     pm.thicknessConcentrate = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0.001, 0.01), initialize=0.001)
-    pm.thicknessDilute      = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0.001, 0.01), initialize=0.001) #\please delete
+    pm.thicknessDilute      = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0.001, 0.01), initialize=0.001)
 
-    
-    # Unit-local outlet variables
+    # Unit-local outlet variables (conc upper bound 7.2 = 40000 mg-N/L / MW_N / scaleFacConc)
     pm.flowOutConcentrateND = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(1e-3, 100), initialize=0.01)
     pm.flowOutDiluteND      = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(1e-3, 10), initialize={1:0.99, 2:0.5, 3:0.5})
-    pm.concOutConcentrateND = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(1e-3, 100), initialize={1:20, 2:5, 3:1})
-    pm.concOutDiluteND      = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(1e-3, 100), initialize=0.3)
+    pm.concOutConcentrateND = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(1e-3, 7.2), initialize={1:7, 2:5, 3:1})
+    pm.concOutDiluteND      = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(1e-3, 7.2), initialize=0.3)
 
-    # NOTE: If you want the molar-flow model to match the old volumetric model's
-    # objective/solution, you likely need to re-introduce the same product/purity
-    # specifications here (and ensure they apply to the correct outlet streams).
-    
     # Unit-local voltage and resistance
     pm.voltCellPair    = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0, 5), initialize={1:0.38, 2:0.33, 3:0.63})
-    pm.resConcentrate  = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(10**-6, 10**-2), initialize=1e-5)
-    pm.resDilute       = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(10**-6, 10**-2), initialize=1e-5)
+    pm.resConcentrate  = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(10**-6, 10**-2), initialize=1e-3)
+    pm.resDilute       = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(10**-6, 10**-2), initialize=1e-3)
     pm.voltNonOhmicCEM = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(10**-4,0.25), initialize=0.01)
     pm.voltNonOhmicAEM = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(10**-4,0.25), initialize=0.01)
 
-    
-    # Unit-local cost variables
-    pm.capex     = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0, 1e6), initialize=1e6)
-    pm.opex1     = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0, 1e6), initialize=1e6)
-    pm.opex2     = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0, 1e6), initialize=1e6)
-    pm.costTotal = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0, 1e6), initialize=1e6)
-    
-    
-    # =========================================================================
-    # EXPRESSIONS: Unit-Local Inlet Conditions from Flowsheet Interface
-    # =========================================================================
-    
-    # first, convert flowsheet level molar flows to volumetric flows and concentrations
-    pm.massStream1 = pyo.Expression(expr = pm.molNStream1 * pm.molweightN + pm.molWStream1 * pm.molweightH2OgMol)   # units: g/s
-    pm.flowStream1 = pyo.Expression(expr = pm.massStream1 / pm.densityH2OGM3)   # units: m3/s
+    # Unit-local cost variables (costTotal removed, it was unused)
+    pm.capex     = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0, 1e6), initialize=1e3)
+    pm.opex1     = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0, 1e6), initialize=1e3)
+    pm.opex2     = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0, 1e6), initialize=1e3)
 
-    pm.concStream1 = pyo.Expression(expr = pm.molNStream1 / pm.flowStream1)   # units: mol/m3
+    # ---- NEW: intermediate quantities as Vars (were Expressions in V2) ------
+    # Bounds are derived from the bounds above and the model equations.
 
-    # Unit 1: stream 1 from mixer 1 (feed + recycle from ED1)
-    pm.flowInED1 = pyo.Expression(expr = pm.flowStream1)
-    pm.concInED1 = pyo.Expression(expr = pm.concStream1)
+    # membrane area (m2) and current density (A/m2)
+    #   currentDensity upper: I_max / A_min = 2e6 (no limiting current constraint without CP)
+    pm.membraneArea   = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(1e-4, 100), initialize=0.2)
+    pm.currentDensity = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0.01, 2e6), initialize=100)
 
-    pm.massStream4 = pyo.Expression(expr = pm.molNStream4 * pm.molweightN + pm.molWStream4 * pm.molweightH2OgMol)   # units: g/s
-    pm.flowStream4 = pyo.Expression(expr = pm.massStream4 / pm.densityH2OGM3)   # units: m3/s
+    # unit inlet: total flow (ND, per cell: flowInED / (numCells * scaleFacFlow)) and concentration (ND)
+    pm.flowInEDND = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(1e-7, 3.4), initialize=0.8)
+    pm.concInEDND = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(2.7e-6, 7.2), initialize=0.25)
 
-    pm.concStream4 = pyo.Expression(expr = pm.molNStream4 / pm.flowStream4)   # units: mol/m3
+    # inlet flow to each channel (ND, per cell)
+    pm.flowInConcND = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0, 3.4), initialize=0.4)
+    pm.flowInDilND  = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0, 3.4), initialize=0.4)
 
-    # Unit 2: stream 4 from mixer 2 (concentrate from ED1 + recycle from ED2)
-    pm.flowInED2 = pyo.Expression(expr = pm.flowStream4)
-    pm.concInED2 = pyo.Expression(expr = pm.concStream4)
-    
-    pm.massStream5 = pyo.Expression(expr = pm.molNStream5 * pm.molweightN + pm.molWStream5 * pm.molweightH2OgMol)   # units: g/s
-    pm.flowStream5In = pyo.Expression(expr = pm.massStream5 / pm.densityH2OGM3)   # units: m3/s
+    # outlet solute flows (ND): flowOutND * concOutND   (upper: molN_max / (scaleFacConc*scaleFacFlow*numCells))
+    pm.nOutConcentrateND = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(1e-6, 9.4), initialize=0.5)
+    pm.nOutDiluteND      = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(1e-6, 9.4), initialize=0.15)
 
-    pm.concStream5In = pyo.Expression(expr = pm.molNStream5 / pm.flowStream5In)   # units: mol/m3
+    # Reynolds number, dilute channel (only the dilute friction factor needs it)
+    pm.reDil = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(5e-4, 7.3e3), initialize=30)
 
-    # Unit 3: stream 5 from ED2 dilute outlet → ED3 inlet
-    pm.flowInED3 = pyo.Expression(expr = pm.flowStream5In)
-    pm.concInED3 = pyo.Expression(expr = pm.concStream5In)
-    
-    # =========================================================================
-    # UNIT MODELS: Create Three Independent ED Unit Submodels
-    # ========================================================================
+    # bulk average concentrations (mol/m3)
+    pm.avgConcConc = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0.19, 2856), initialize=250)
+    pm.avgConcDil  = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0.19, 2856), initialize=100)
 
-    def flowInConcRule(m, unitIdx):
-        if unitIdx == 1:
-            return m.flowSplit[unitIdx] * m.flowInED1 / m.numCells
-        if unitIdx == 2:
-            return m.flowSplit[unitIdx] * m.flowInED2 / m.numCells
-        return m.flowSplit[unitIdx] * m.flowInED3 / m.numCells
-    pm.flowInConc = pyo.Expression(pm.units, rule=flowInConcRule)
+    # concentration difference across the membranes: avgConcConc - avgConcDil
+    # (> 0 because voltNonOhmic >= 1e-4 in the Donnan equation)
+    pm.diffConc = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0, 2856), initialize=150)
 
-    def flowInDilRule(m, unitIdx):
-        if unitIdx == 1:
-            return (1 - m.flowSplit[unitIdx]) * m.flowInED1 / m.numCells
-        if unitIdx == 2:
-            return (1 - m.flowSplit[unitIdx]) * m.flowInED2 / m.numCells
-        return (1 - m.flowSplit[unitIdx]) * m.flowInED3 / m.numCells
-    pm.flowInDil = pyo.Expression(pm.units, rule=flowInDilRule)
+    # fluxes (ND): fluxIonsTotal / (scaleFacFlow*scaleFacConc), fluxWaterTotal / scaleFacFlow
+    pm.fluxIonsTotalND  = pyo.Var(pm.units, bounds=(-9.4e4, 9.4e4), initialize=0.2)
+    pm.fluxWaterTotalND = pyo.Var(pm.units, bounds=(-3.6e4, 3.6e4), initialize=0.01)
 
-    def concInConcRule(m, unitIdx):
-        if unitIdx == 1:
-            return m.concInED1
-        if unitIdx == 2:
-            return m.concInED2
-        return m.concInED3
-    pm.concInConc = pyo.Expression(pm.units, rule=concInConcRule)
+    # transfer through the membrane area (ND): flux * area
+    pm.transIonsND  = pyo.Var(pm.units, bounds=(-9.4, 9.4), initialize=0.04)
+    pm.transWaterND = pyo.Var(pm.units, bounds=(-3.6, 3.6), initialize=0.002)
 
-    def concInDilRule(m, unitIdx):
-        if unitIdx == 1:
-            return m.concInED1
-        if unitIdx == 2:
-            return m.concInED2
-        return m.concInED3
-    pm.concInDil = pyo.Expression(pm.units, rule=concInDilRule)
-
-    def uConcRule(m, unitIdx):
-        return 0.5 * (m.flowOutConcentrateND[unitIdx] * m.scaleFacFlow[unitIdx] + m.flowInConc[unitIdx]) / (
-            m.memWidth[unitIdx] * m.thicknessConcentrate[unitIdx]
-        )
-    pm.uConc = pyo.Expression(pm.units, rule=uConcRule)
-
-    def uDilRule(m, unitIdx):
-        return 0.5 * (m.flowOutDiluteND[unitIdx] * m.scaleFacFlow[unitIdx] + m.flowInDil[unitIdx]) / (
-            m.memWidth[unitIdx] * m.thicknessDilute[unitIdx]
-        )
-    pm.uDil = pyo.Expression(pm.units, rule=uDilRule)
-
-    def reConcRule(m, unitIdx):
-        return m.densityManure * m.uConc[unitIdx] * (2 * m.thicknessConcentrate[unitIdx]) / m.viscosityManure
-    pm.reConc = pyo.Expression(pm.units, rule=reConcRule)
-
-    def reDilRule(m, unitIdx):
-        return m.densityManure * m.uDil[unitIdx] * (2 * m.thicknessDilute[unitIdx]) / m.viscosityManure
-    pm.reDil = pyo.Expression(pm.units, rule=reDilRule)
-
-    def avgConcConcRule(m, unitIdx):
-        return 0.5 * (m.concOutConcentrateND[unitIdx] * m.scaleFacConc[unitIdx] + m.concInConc[unitIdx])
-    pm.avgConcConc = pyo.Expression(pm.units, rule=avgConcConcRule)
-
-    def avgConcDilRule(m, unitIdx):
-        return 0.5 * (m.concOutDiluteND[unitIdx] * m.scaleFacConc[unitIdx] + m.concInDil[unitIdx])
-    pm.avgConcDil = pyo.Expression(pm.units, rule=avgConcDilRule)
-
-    def condFluxRule(m, unitIdx):
-        return (m.transCEM - (1 - m.transAEM)) * (m.current[unitIdx]/(m.memWidth[unitIdx]*m.memWidth[unitIdx] * m.faraday))
-    pm.condFlux = pyo.Expression(pm.units, rule=condFluxRule)
-
-    def diffFluxAEMRule(m, unitIdx):
-        return -(m.saltDiffAEM / m.thicknessAEM) * (m.avgConcConc[unitIdx] - m.avgConcDil[unitIdx])
-    pm.diffFluxAEM = pyo.Expression(pm.units, rule=diffFluxAEMRule)
-
-    def diffFluxCEMRule(m, unitIdx):
-        return -(m.saltDiffCEM / m.thicknessCEM) * (m.avgConcConc[unitIdx] - m.avgConcDil[unitIdx])
-    pm.diffFluxCEM = pyo.Expression(pm.units, rule=diffFluxCEMRule)
-
-    def fluxIonsRule(m, unitIdx):
-        return m.condFlux[unitIdx] + m.diffFluxAEM[unitIdx] + m.diffFluxCEM[unitIdx]
-    pm.fluxIonsTotal = pyo.Expression(pm.units, rule=fluxIonsRule)
-
-    def osmWaterFluxAEMRule(m, unitIdx):
-        return m.waterPermAEM * m.vantHoffNumber * m.Rg * m.temp * (m.osmoticCoeff * m.avgConcConc[unitIdx] - m.osmoticCoeff * m.avgConcDil[unitIdx])
-    pm.osmWaterFluxAEM = pyo.Expression(pm.units, rule=osmWaterFluxAEMRule)
-
-    def osmWaterFluxCEMRule(m, unitIdx):
-        return m.waterPermCEM * m.vantHoffNumber * m.Rg * m.temp * (m.osmoticCoeff * m.avgConcConc[unitIdx] - m.osmoticCoeff * m.avgConcDil[unitIdx])
-    pm.osmWaterFluxCEM = pyo.Expression(pm.units, rule=osmWaterFluxCEMRule)
-
-    def eosmWaterFluxRule(m, unitIdx):
-        return m.waterTransNumber * m.fluxIonsTotal[unitIdx] * m.molweightH2O / m.densityH2O
-    pm.eosmWaterFlux = pyo.Expression(pm.units, rule=eosmWaterFluxRule)
-
-    def fluxWaterTotalRule(m, unitIdx):
-        return m.osmWaterFluxAEM[unitIdx] + m.osmWaterFluxCEM[unitIdx] + m.eosmWaterFlux[unitIdx]
-    pm.fluxWaterTotal = pyo.Expression(pm.units, rule=fluxWaterTotalRule)
-
+    # pumping cost of each channel ($), opex2 = opex2Conc + opex2Dil
+    pm.opex2Conc = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0, 1e6), initialize=1)
+    pm.opex2Dil  = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0, 1e6), initialize=1)
 
 
     ######################################################################################################
     # CONSTRUCT CONSTRAINTS
     ######################################################################################################
 
+    # ---- membrane area and current density ----------------------------------
+    def membraneAreaRule(m, unitIdx):
+        return m.membraneArea[unitIdx] - m.memLength[unitIdx] * m.memWidth[unitIdx] == 0
+    pm.conMembraneArea = pyo.Constraint(pm.units, rule=membraneAreaRule)
+
+    def currentDensityRule(m, unitIdx):
+        return m.currentDensity[unitIdx] * m.membraneArea[unitIdx] - m.current[unitIdx] == 0
+    pm.conCurrentDensity = pyo.Constraint(pm.units, rule=currentDensityRule)
+
+    # ---- unit inlet from the flowsheet streams --------------------------------
+    # flowInED (m3/s) = (molN * MW_N + molW * MW_H2O) / rho,   flowInEDND = flowInED / (numCells * scaleFacFlow)
+    def flowInEDRule(m, unitIdx):
+        if unitIdx == 1:
+            return m.flowInEDND[unitIdx] * m.numCells * m.scaleFacFlow[unitIdx] * m.densityH2OGM3 - (m.molNStream1 * m.molweightN + m.molWStream1 * m.molweightH2OgMol) == 0
+        if unitIdx == 2:
+            return m.flowInEDND[unitIdx] * m.numCells * m.scaleFacFlow[unitIdx] * m.densityH2OGM3 - (m.molNStream4 * m.molweightN + m.molWStream4 * m.molweightH2OgMol) == 0
+        return m.flowInEDND[unitIdx] * m.numCells * m.scaleFacFlow[unitIdx] * m.densityH2OGM3 - (m.molNStream5 * m.molweightN + m.molWStream5 * m.molweightH2OgMol) == 0
+    pm.conFlowInED = pyo.Constraint(pm.units, rule=flowInEDRule)
+
+    # concInED * flowInED = molN   (instead of concInED = molN / flowInED)
+    def concInEDRule(m, unitIdx):
+        if unitIdx == 1:
+            return m.concInEDND[unitIdx] * m.scaleFacConc[unitIdx] * m.flowInEDND[unitIdx] * m.numCells * m.scaleFacFlow[unitIdx] - m.molNStream1 == 0
+        if unitIdx == 2:
+            return m.concInEDND[unitIdx] * m.scaleFacConc[unitIdx] * m.flowInEDND[unitIdx] * m.numCells * m.scaleFacFlow[unitIdx] - m.molNStream4 == 0
+        return m.concInEDND[unitIdx] * m.scaleFacConc[unitIdx] * m.flowInEDND[unitIdx] * m.numCells * m.scaleFacFlow[unitIdx] - m.molNStream5 == 0
+    pm.conConcInED = pyo.Constraint(pm.units, rule=concInEDRule)
+
+    def flowInConcRule(m, unitIdx):
+        return m.flowInConcND[unitIdx] - m.flowSplit[unitIdx] * m.flowInEDND[unitIdx] == 0
+    pm.conFlowInConc = pyo.Constraint(pm.units, rule=flowInConcRule)
+
+    def flowInDilRule(m, unitIdx):
+        return m.flowInDilND[unitIdx] - (1 - m.flowSplit[unitIdx]) * m.flowInEDND[unitIdx] == 0
+    pm.conFlowInDil = pyo.Constraint(pm.units, rule=flowInDilRule)
+
+    # ---- outlet solute flows ----------------------------------------------------
+    def nOutConcentrateRule(m, unitIdx):
+        return m.nOutConcentrateND[unitIdx] - m.flowOutConcentrateND[unitIdx] * m.concOutConcentrateND[unitIdx] == 0
+    pm.conNOutConcentrate = pyo.Constraint(pm.units, rule=nOutConcentrateRule)
+
+    def nOutDiluteRule(m, unitIdx):
+        return m.nOutDiluteND[unitIdx] - m.flowOutDiluteND[unitIdx] * m.concOutDiluteND[unitIdx] == 0
+    pm.conNOutDilute = pyo.Constraint(pm.units, rule=nOutDiluteRule)
+
+    # ---- Reynolds number (dilute) -------------------------------------------------
+    # V2: u = 0.5 * (Fout + Fin) / (W * delta),  Re = rho * u * 2 * delta / mu
+    #  => Re * W = (rho / mu) * (Fout + Fin)     (delta cancels)
+    def reDilRule(m, unitIdx):
+        return m.reDil[unitIdx] * m.memWidth[unitIdx] - (m.densityManure / m.viscosityManure) * m.scaleFacFlow[unitIdx] * (m.flowOutDiluteND[unitIdx] + m.flowInDilND[unitIdx]) == 0
+    pm.conReDil = pyo.Constraint(pm.units, rule=reDilRule)
+
+    # ---- bulk average concentrations ------------------------------------------
+    def avgConcConcRule(m, unitIdx):
+        return m.avgConcConc[unitIdx] - 0.5 * (m.concOutConcentrateND[unitIdx] * m.scaleFacConc[unitIdx] + m.concInEDND[unitIdx] * m.scaleFacConc[unitIdx]) == 0
+    pm.conAvgConcConc = pyo.Constraint(pm.units, rule=avgConcConcRule)
+
+    def avgConcDilRule(m, unitIdx):
+        return m.avgConcDil[unitIdx] - 0.5 * (m.concOutDiluteND[unitIdx] * m.scaleFacConc[unitIdx] + m.concInEDND[unitIdx] * m.scaleFacConc[unitIdx]) == 0
+    pm.conAvgConcDil = pyo.Constraint(pm.units, rule=avgConcDilRule)
+
+    def diffConcRule(m, unitIdx):
+        return m.diffConc[unitIdx] - m.avgConcConc[unitIdx] + m.avgConcDil[unitIdx] == 0
+    pm.conDiffConc = pyo.Constraint(pm.units, rule=diffConcRule)
+
+    # ---- resistances ------------------------------------------------------------
     def resConcRule(m, unitIdx):
         return m.resConcentrate[unitIdx] * m.conducConcentrate * m.avgConcConc[unitIdx] - m.thicknessConcentrate[unitIdx] == 0
     pm.resConcConstraint = pyo.Constraint(pm.units, rule=resConcRule)
@@ -392,155 +379,216 @@ def const_model(returnPyomoModel: bool = False):
         return m.resDilute[unitIdx] * m.conducDilute * m.avgConcDil[unitIdx] - m.thicknessDilute[unitIdx] == 0
     pm.resDilConstraint = pyo.Constraint(pm.units, rule=resDilRule)
 
+    # ---- Donnan potential, log form -----------------------------------------------
+    # V2: exp(V * F / (p * R * T)) * avgConcDil - avgConcConc == 0
+    #  => V * F / (p * R * T) - log(avgConcConc) + log(avgConcDil) == 0
     def voltNonOhmicCEMRule(m, unitIdx):
-        return pyo.exp(m.voltNonOhmicCEM[unitIdx] * m.faraday / (m.permSelCEM * m.Rg * m.temp)) * m.avgConcDil[unitIdx] - m.avgConcConc[unitIdx] == 0
+        return m.voltNonOhmicCEM[unitIdx] * m.faraday / (m.permSelCEM * m.Rg * m.temp) - pyo.log(m.avgConcConc[unitIdx]) + pyo.log(m.avgConcDil[unitIdx]) == 0
     pm.voltNonOhmicCEMConstraint = pyo.Constraint(pm.units, rule=voltNonOhmicCEMRule)
 
     def voltNonOhmicAEMRule(m, unitIdx):
-        return pyo.exp(m.voltNonOhmicAEM[unitIdx] * m.faraday / (m.permSelAEM * m.Rg * m.temp)) * m.avgConcDil[unitIdx] - m.avgConcConc[unitIdx] == 0
+        return m.voltNonOhmicAEM[unitIdx] * m.faraday / (m.permSelAEM * m.Rg * m.temp) - pyo.log(m.avgConcConc[unitIdx]) + pyo.log(m.avgConcDil[unitIdx]) == 0
     pm.voltNonOhmicAEMConstraint = pyo.Constraint(pm.units, rule=voltNonOhmicAEMRule)
 
-    def resOhmicRule(m, unitIdx):
-        return m.resConcentrate[unitIdx] + m.resDilute[unitIdx] + m.resCEM + m.resAEM
-    pm.resOhmic = pyo.Expression(pm.units, rule=resOhmicRule)
+    # ---- fluxes -------------------------------------------------------------------
+    # V2: fluxIonsTotal = condFlux + diffFluxAEM + diffFluxCEM
+    #     condFlux    = (transCEM - (1 - transAEM)) * j / F
+    #     diffFluxAEM = -(saltDiffAEM / thicknessAEM) * (avgConcConc - avgConcDil)
+    #     diffFluxCEM = -(saltDiffCEM / thicknessCEM) * (avgConcConc - avgConcDil)
+    # (divided through by scaleFacFlow * scaleFacConc)
+    def fluxIonsTotalRule(m, unitIdx):
+        return m.fluxIonsTotalND[unitIdx] - (
+            (m.transCEM - (1 - m.transAEM)) / m.faraday / (m.scaleFacFlow[unitIdx] * m.scaleFacConc[unitIdx]) * m.currentDensity[unitIdx]
+            - (m.saltDiffAEM / m.thicknessAEM) / (m.scaleFacFlow[unitIdx] * m.scaleFacConc[unitIdx]) * m.diffConc[unitIdx]
+            - (m.saltDiffCEM / m.thicknessCEM) / (m.scaleFacFlow[unitIdx] * m.scaleFacConc[unitIdx]) * m.diffConc[unitIdx]) == 0
+    pm.conFluxIonsTotal = pyo.Constraint(pm.units, rule=fluxIonsTotalRule)
 
-    def voltNonOhmRule(m, unitIdx):
-        return m.voltNonOhmicCEM[unitIdx] + m.voltNonOhmicAEM[unitIdx]
-    pm.voltNonOhm = pyo.Expression(pm.units, rule=voltNonOhmRule)
+    # V2: fluxWaterTotal = osmWaterFluxAEM + osmWaterFluxCEM + eosmWaterFlux
+    # (divided through by scaleFacFlow)
+    def fluxWaterTotalRule(m, unitIdx):
+        return m.fluxWaterTotalND[unitIdx] - (
+            m.waterPermAEM * m.vantHoffNumber * m.Rg * m.temp * m.osmoticCoeff / m.scaleFacFlow[unitIdx] * m.diffConc[unitIdx]
+            + m.waterPermCEM * m.vantHoffNumber * m.Rg * m.temp * m.osmoticCoeff / m.scaleFacFlow[unitIdx] * m.diffConc[unitIdx]
+            + m.waterTransNumber * m.molweightH2O / m.densityH2O * m.scaleFacConc[unitIdx] * m.fluxIonsTotalND[unitIdx]) == 0
+    pm.conFluxWaterTotal = pyo.Constraint(pm.units, rule=fluxWaterTotalRule)
 
+    # flux * membrane area
+    def transIonsRule(m, unitIdx):
+        return m.transIonsND[unitIdx] - m.fluxIonsTotalND[unitIdx] * m.membraneArea[unitIdx] == 0
+    pm.conTransIons = pyo.Constraint(pm.units, rule=transIonsRule)
+
+    def transWaterRule(m, unitIdx):
+        return m.transWaterND[unitIdx] - m.fluxWaterTotalND[unitIdx] * m.membraneArea[unitIdx] == 0
+    pm.conTransWater = pyo.Constraint(pm.units, rule=transWaterRule)
+
+    # ---- mass and component balances --------------------------------------------
+    # same as V2, divided through by scaleFacFlow (and scaleFacConc)
     def massBalConcentrateRule(m, unitIdx):
-        return m.flowOutConcentrateND[unitIdx] - (m.flowInConc[unitIdx] / m.scaleFacFlow[unitIdx]) - \
-               (m.fluxWaterTotal[unitIdx] * m.memWidth[unitIdx] * m.memWidth[unitIdx] / m.scaleFacFlow[unitIdx]) - \
-               ((m.molweightNH4Cl * 0.001 / m.densityH2O) * m.fluxIonsTotal[unitIdx] * \
-                m.memWidth[unitIdx] * m.memWidth[unitIdx] / m.scaleFacFlow[unitIdx]) == 0
+        return m.flowOutConcentrateND[unitIdx] - m.flowInConcND[unitIdx] - m.transWaterND[unitIdx] - \
+               (m.molweightNH4Cl * 0.001 / m.densityH2O) * m.scaleFacConc[unitIdx] * m.transIonsND[unitIdx] == 0
     pm.conMassBalConc = pyo.Constraint(pm.units, rule=massBalConcentrateRule)
 
     def massBalDiluteRule(m, unitIdx):
-        return m.flowOutDiluteND[unitIdx] - (m.flowInDil[unitIdx] / m.scaleFacFlow[unitIdx]) + \
-               (m.fluxWaterTotal[unitIdx] * m.memWidth[unitIdx] * m.memWidth[unitIdx] / m.scaleFacFlow[unitIdx]) + \
-               ((m.molweightNH4Cl * 0.001 / m.densityH2O) * m.fluxIonsTotal[unitIdx] * \
-                m.memWidth[unitIdx] * m.memWidth[unitIdx] / m.scaleFacFlow[unitIdx]) == 0
+        return m.flowOutDiluteND[unitIdx] - m.flowInDilND[unitIdx] + m.transWaterND[unitIdx] + \
+               (m.molweightNH4Cl * 0.001 / m.densityH2O) * m.scaleFacConc[unitIdx] * m.transIonsND[unitIdx] == 0
     pm.conMassBalDil = pyo.Constraint(pm.units, rule=massBalDiluteRule)
 
+    # inlet solute: flowInConc * concIn = flowSplit * flowInED / numCells * molN / flowInED = flowSplit * molN / numCells
     def compBalConcentrateRule(m, unitIdx):
-        return (m.flowOutConcentrateND[unitIdx] * m.concOutConcentrateND[unitIdx]) - \
-               (m.flowInConc[unitIdx] * m.concInConc[unitIdx]) / (m.scaleFacFlow[unitIdx] * m.scaleFacConc[unitIdx]) - \
-               m.fluxIonsTotal[unitIdx] * m.memWidth[unitIdx] * m.memWidth[unitIdx] / (m.scaleFacFlow[unitIdx] * m.scaleFacConc[unitIdx]) == 0
+        if unitIdx == 1:
+            molNIn = m.molNStream1
+        elif unitIdx == 2:
+            molNIn = m.molNStream4
+        else:
+            molNIn = m.molNStream5
+        return m.nOutConcentrateND[unitIdx] - m.transIonsND[unitIdx] - \
+               m.flowSplit[unitIdx] * molNIn / (m.numCells * m.scaleFacFlow[unitIdx] * m.scaleFacConc[unitIdx]) == 0
     pm.conCompBalConc = pyo.Constraint(pm.units, rule=compBalConcentrateRule)
 
     def compBalDiluteRule(m, unitIdx):
-        return (m.flowOutDiluteND[unitIdx] * m.concOutDiluteND[unitIdx]) - \
-               (m.flowInDil[unitIdx] * m.concInDil[unitIdx]) / (m.scaleFacFlow[unitIdx] * m.scaleFacConc[unitIdx]) + \
-               m.fluxIonsTotal[unitIdx] * m.memWidth[unitIdx] * m.memWidth[unitIdx] / (m.scaleFacFlow[unitIdx] * m.scaleFacConc[unitIdx]) == 0
+        if unitIdx == 1:
+            molNIn = m.molNStream1
+        elif unitIdx == 2:
+            molNIn = m.molNStream4
+        else:
+            molNIn = m.molNStream5
+        return m.nOutDiluteND[unitIdx] + m.transIonsND[unitIdx] - \
+               (1 - m.flowSplit[unitIdx]) * molNIn / (m.numCells * m.scaleFacFlow[unitIdx] * m.scaleFacConc[unitIdx]) == 0
     pm.conCompBalDil = pyo.Constraint(pm.units, rule=compBalDiluteRule)
 
+    # ---- voltage ------------------------------------------------------------------
     def voltageRule(m, unitIdx):
-        return m.voltCellPair[unitIdx] - m.voltNonOhm[unitIdx] - m.resOhmic[unitIdx] * m.current[unitIdx]/(m.memWidth[unitIdx] * m.memWidth[unitIdx]) == 0
+        return m.voltCellPair[unitIdx] - m.voltNonOhmicCEM[unitIdx] - m.voltNonOhmicAEM[unitIdx] - \
+               (m.resConcentrate[unitIdx] + m.resDilute[unitIdx] + m.resCEM + m.resAEM) * m.currentDensity[unitIdx] == 0
     pm.conVoltage = pyo.Constraint(pm.units, rule=voltageRule)
 
+    # ---- costs ----------------------------------------------------------------------
     def capexRule(m, unitIdx):
-        return m.capex[unitIdx] == 6800 * m.memWidth[unitIdx] * m.memWidth[unitIdx] + 2 * 100 * (m.numCells - 2) * m.memWidth[unitIdx] * m.memWidth[unitIdx]
+        return m.capex[unitIdx] == 6800 * m.membraneArea[unitIdx] + 2 * 100 * (m.numCells - 2) * m.membraneArea[unitIdx]
     pm.conCapex = pyo.Constraint(pm.units, rule=capexRule)
 
+    # V2: voltBlank = resBlank * I / A = resBlank * j
     def opex1Rule(m, unitIdx):
-        voltBlank = m.resBlank * m.current[unitIdx]/(m.memWidth[unitIdx] * m.memWidth[unitIdx])
+        voltBlank = m.resBlank * m.currentDensity[unitIdx]
         voltTotal = voltBlank + m.numCells * m.voltCellPair[unitIdx]
         return m.opex1[unitIdx] == m.costElec * (24 * 10**-3) * voltTotal * m.current[unitIdx] * m.daysOperation
     pm.conOpex1 = pyo.Constraint(pm.units, rule=opex1Rule)
 
+    # V2: presDrop = rho * f * L * u**2 / (4 * delta),  u = 0.5 * Fsum / (W * delta),  Fsum = Fout + Fin
+    #     pumping cost = costElec * 0.024 * numCells * daysOperation * presDrop * Fsum / 2,  Re = rho * Fsum / (W * mu)
+    #   conc, f = 1400 / Re:        presDrop1 * Fsum / 2 = 43.75 * mu * L * Fsum**2 / (W * delta**3)
+    #   dil,  f = 104.5 / Re**0.37: presDrop2 * Fsum / 2 = 104.5 * mu * L * Fsum**2 * Re**0.63 / (32 * W * delta**3)
+    # with Fsum = (flowOutND + flowInND) * scaleFacFlow and delta written in mm (1000 * delta)
+    # so that every coefficient is O(0.1 - 10):
+    #   opex2Conc * W * (1000*delta)**3 = costFac * 1e9 * 43.75        * L * FsumND**2
+    #   opex2Dil  * W * (1000*delta)**3 = costFac * 1e9 * 104.5 / 32   * L * FsumND**2 * Re**0.63
+    #   costFac = costElec * 0.024 * numCells * daysOperation * mu * scaleFacFlow**2
+    def pumpConcRule(m, unitIdx):
+        costFac = m.costElec * (24 * 10**-3) * m.numCells * m.daysOperation * m.viscosityManure * m.scaleFacFlow[unitIdx]**2
+        return m.opex2Conc[unitIdx] * m.memWidth[unitIdx] * (1000 * m.thicknessConcentrate[unitIdx])**3 - \
+               costFac * 1e9 * 43.75 * m.memLength[unitIdx] * (m.flowOutConcentrateND[unitIdx] + m.flowInConcND[unitIdx])**2 == 0
+    pm.conPumpConc = pyo.Constraint(pm.units, rule=pumpConcRule)
+
+    def pumpDilRule(m, unitIdx):
+        costFac = m.costElec * (24 * 10**-3) * m.numCells * m.daysOperation * m.viscosityManure * m.scaleFacFlow[unitIdx]**2
+        return m.opex2Dil[unitIdx] * m.memWidth[unitIdx] * (1000 * m.thicknessDilute[unitIdx])**3 - \
+               costFac * 1e9 * 104.5 / 32 * m.memLength[unitIdx] * (m.flowOutDiluteND[unitIdx] + m.flowInDilND[unitIdx])**2 * m.reDil[unitIdx]**0.63 == 0
+    pm.conPumpDil = pyo.Constraint(pm.units, rule=pumpDilRule)
+
     def opex2Rule(m, unitIdx):
-        flowOutConc = m.flowOutConcentrateND[unitIdx] * m.scaleFacFlow[unitIdx]
-        flowOutDil = m.flowOutDiluteND[unitIdx] * m.scaleFacFlow[unitIdx]
-        fConc = 1400 / m.reConc[unitIdx]
-        fDil = 104.5 / (m.reDil[unitIdx]**0.37)
-        presDrop1 = m.densityManure * fConc * m.memWidth[unitIdx] * (m.uConc[unitIdx])**2 / (4 * m.thicknessConcentrate[unitIdx])
-        presDrop2 = m.densityManure * fDil * m.memWidth[unitIdx] * (m.uDil[unitIdx])**2 / (4 * m.thicknessDilute[unitIdx])
-        pumpingCost = m.costElec * (24 * 10**-3) * (presDrop1 * ((flowOutConc + m.flowInConc[unitIdx]) / 2) + presDrop2 * ((flowOutDil + m.flowInDil[unitIdx]) / 2)) * m.numCells * m.daysOperation
-        return m.opex2[unitIdx] == pumpingCost
+        return m.opex2[unitIdx] == m.opex2Conc[unitIdx] + m.opex2Dil[unitIdx]
     pm.conopex2 = pyo.Constraint(pm.units, rule=opex2Rule)
+
+    # ---- geometry (see note C) ------------------------------------------------------
+    def aspectRatioRule(m, unitIdx):
+        return m.memWidth[unitIdx] - m.memLength[unitIdx] <= 0
+    pm.conAspectRatio = pyo.Constraint(pm.units, rule=aspectRatioRule)
+
+    # OPTIONAL: minimum mean velocity in each channel, u = 0.5 * Fsum / (W * delta) >= uMin [m/s]
+    # (typical ED stacks run at 1-10 cm/s). Written without division:
+    # uMin = 0.01
+    # def minVelConcRule(m, unitIdx):
+    #     return 0.5 * m.scaleFacFlow[unitIdx] * (m.flowOutConcentrateND[unitIdx] + m.flowInConcND[unitIdx]) - uMin * m.memWidth[unitIdx] * m.thicknessConcentrate[unitIdx] >= 0
+    # pm.conMinVelConc = pyo.Constraint(pm.units, rule=minVelConcRule)
+    # def minVelDilRule(m, unitIdx):
+    #     return 0.5 * m.scaleFacFlow[unitIdx] * (m.flowOutDiluteND[unitIdx] + m.flowInDilND[unitIdx]) - uMin * m.memWidth[unitIdx] * m.thicknessDilute[unitIdx] >= 0
+    # pm.conMinVelDil = pyo.Constraint(pm.units, rule=minVelDilRule)
 
 
     # convert outlet flows and concentrations to molar flows for flowsheet-level linking
+    #   molN = concStream * flowStream = (concOutND * scaleFacConc) * (flowOutND * scaleFacFlow * numCells)
+    #        = nOutND * scaleFacConc * scaleFacFlow * numCells
+    #   molW = flowStream * (rho - concStream * MW_N) / MW_H2O
+    #        = scaleFacFlow * numCells * (flowOutND * rho - nOutND * scaleFacConc * MW_N) / MW_H2O
+    # All linear now.
 
     # unit 1 outlets: stream 2 (dilute), stream 3 (concentrate)
-    pm.flowStream2 = pyo.Expression(expr = pm.flowOutDiluteND[1] * pm.scaleFacFlow[1]  * pm.numCells)   # units: m3/s 
-    pm.concStream2 = pyo.Expression(expr = pm.concOutDiluteND[1] * pm.scaleFacConc[1])   # units: mol/m3
     def conMolNStream2Rule(m, unitIdx):
         if unitIdx != 1:
             return pyo.Constraint.Skip
-        return m.molNStream2 == m.concStream2 * m.flowStream2
-    pm.conMolNStream2 = pyo.Constraint(pm.units, rule=conMolNStream2Rule)   # units: mol/s 
+        return m.molNStream2 == m.nOutDiluteND[1] * m.scaleFacConc[1] * m.scaleFacFlow[1] * m.numCells
+    pm.conMolNStream2 = pyo.Constraint(pm.units, rule=conMolNStream2Rule)   # units: mol/s
     def conMolWStream2Rule(m, unitIdx):
         if unitIdx != 1:
             return pyo.Constraint.Skip
-        return m.molWStream2 == m.flowStream2 * (pm.densityH2OGM3 - (pm.concStream2 * pm.molweightN)) / pm.molweightH2OgMol
+        return m.molWStream2 == m.scaleFacFlow[1] * m.numCells * (m.flowOutDiluteND[1] * m.densityH2OGM3 - m.nOutDiluteND[1] * m.scaleFacConc[1] * m.molweightN) / m.molweightH2OgMol
     pm.conMolWStream2 = pyo.Constraint(pm.units, rule=conMolWStream2Rule)   # units: mol/s
 
-    pm.flowStream3 = pyo.Expression(expr = pm.flowOutConcentrateND[1] * pm.scaleFacFlow[1] * pm.numCells)
-    pm.concStream3 = pyo.Expression(expr = pm.concOutConcentrateND[1] * pm.scaleFacConc[1])   # units: mol/m3
     def conMolNStream3Rule(m, unitIdx):
         if unitIdx != 1:
             return pyo.Constraint.Skip
-        return m.molNStream3 == m.concStream3 * m.flowStream3
+        return m.molNStream3 == m.nOutConcentrateND[1] * m.scaleFacConc[1] * m.scaleFacFlow[1] * m.numCells
     pm.conMolNStream3 = pyo.Constraint(pm.units, rule=conMolNStream3Rule)   # units: mol/s
     def conMolWStream3Rule(m, unitIdx):
         if unitIdx != 1:
             return pyo.Constraint.Skip
-        return m.molWStream3 == m.flowStream3 * (pm.densityH2OGM3 - (pm.concStream3 * pm.molweightN)) / pm.molweightH2OgMol
+        return m.molWStream3 == m.scaleFacFlow[1] * m.numCells * (m.flowOutConcentrateND[1] * m.densityH2OGM3 - m.nOutConcentrateND[1] * m.scaleFacConc[1] * m.molweightN) / m.molweightH2OgMol
     pm.conMolWStream3 = pyo.Constraint(pm.units, rule=conMolWStream3Rule)   # units: mol/s
 
-    # unit 2 outlets: stream 5 (concentrate), stream 6 (dilute) 
-    pm.flowStream5 = pyo.Expression(expr = pm.flowOutConcentrateND[2] * pm.scaleFacFlow[2] * pm.numCells)
-    pm.concStream5 = pyo.Expression(expr = pm.concOutConcentrateND[2] * pm.scaleFacConc[2])
+    # unit 2 outlets: stream 5 (concentrate), stream 6 (dilute)
     def conMolNStream5Rule(m, unitIdx):
         if unitIdx != 2:
             return pyo.Constraint.Skip
-        return m.molNStream5 == m.concStream5 * m.flowStream5
+        return m.molNStream5 == m.nOutConcentrateND[2] * m.scaleFacConc[2] * m.scaleFacFlow[2] * m.numCells
     pm.conMolNStream5 = pyo.Constraint(pm.units, rule=conMolNStream5Rule)   # units: mol/s
     def conMolWStream5Rule(m, unitIdx):
         if unitIdx != 2:
             return pyo.Constraint.Skip
-        return m.molWStream5 == m.flowStream5 * (pm.densityH2OGM3 - (pm.concStream5 * pm.molweightN)) / pm.molweightH2OgMol
+        return m.molWStream5 == m.scaleFacFlow[2] * m.numCells * (m.flowOutConcentrateND[2] * m.densityH2OGM3 - m.nOutConcentrateND[2] * m.scaleFacConc[2] * m.molweightN) / m.molweightH2OgMol
     pm.conMolWStream5 = pyo.Constraint(pm.units, rule=conMolWStream5Rule)   # units: mol/s
 
-    pm.flowStream6 = pyo.Expression(expr = pm.flowOutDiluteND[2] * pm.scaleFacFlow[2] * pm.numCells)
-    pm.concStream6 = pyo.Expression(expr = pm.concOutDiluteND[2] * pm.scaleFacConc[2])
     def conMolNStream6Rule(m, unitIdx):
         if unitIdx != 2:
             return pyo.Constraint.Skip
-        return m.molNStream6 == m.concStream6 * m.flowStream6
+        return m.molNStream6 == m.nOutDiluteND[2] * m.scaleFacConc[2] * m.scaleFacFlow[2] * m.numCells
     pm.conMolNStream6 = pyo.Constraint(pm.units, rule=conMolNStream6Rule)   # units: mol/s
     def conMolWStream6Rule(m, unitIdx):
         if unitIdx != 2:
             return pyo.Constraint.Skip
-        return m.molWStream6 == m.flowStream6 * (pm.densityH2OGM3 - (pm.concStream6 * pm.molweightN)) / pm.molweightH2OgMol
+        return m.molWStream6 == m.scaleFacFlow[2] * m.numCells * (m.flowOutDiluteND[2] * m.densityH2OGM3 - m.nOutDiluteND[2] * m.scaleFacConc[2] * m.molweightN) / m.molweightH2OgMol
     pm.conMolWStream6 = pyo.Constraint(pm.units, rule=conMolWStream6Rule)   # units: mol/s
 
     # unit 3 outlets: stream 7 (concentrate), stream 8 (dilute)
-    pm.flowStream7 = pyo.Expression(expr = pm.flowOutConcentrateND[3] * pm.scaleFacFlow[3] * pm.numCells)
-    pm.concStream7 = pyo.Expression(expr = pm.concOutConcentrateND[3] * pm.scaleFacConc[3])
     def conMolNStream7Rule(m, unitIdx):
         if unitIdx != 3:
             return pyo.Constraint.Skip
-        return m.molNStream7 == m.concStream7 * m.flowStream7
+        return m.molNStream7 == m.nOutConcentrateND[3] * m.scaleFacConc[3] * m.scaleFacFlow[3] * m.numCells
     pm.conMolNStream7 = pyo.Constraint(pm.units, rule=conMolNStream7Rule)   # units: mol/s
     def conMolWStream7Rule(m, unitIdx):
         if unitIdx != 3:
             return pyo.Constraint.Skip
-        return m.molWStream7 == m.flowStream7 * (pm.densityH2OGM3 - (pm.concStream7 * pm.molweightN)) / pm.molweightH2OgMol
+        return m.molWStream7 == m.scaleFacFlow[3] * m.numCells * (m.flowOutConcentrateND[3] * m.densityH2OGM3 - m.nOutConcentrateND[3] * m.scaleFacConc[3] * m.molweightN) / m.molweightH2OgMol
     pm.conMolWStream7 = pyo.Constraint(pm.units, rule=conMolWStream7Rule)   # units: mol/s
 
-    pm.flowStream8 = pyo.Expression(expr = pm.flowOutDiluteND[3] * pm.scaleFacFlow[3] * pm.numCells )
-    pm.concStream8 = pyo.Expression(expr = pm.concOutDiluteND[3] * pm.scaleFacConc[3])      
     def conMolNStream8Rule(m, unitIdx):
         if unitIdx != 3:
             return pyo.Constraint.Skip
-        return m.molNStream8 == m.concStream8 * m.flowStream8
+        return m.molNStream8 == m.nOutDiluteND[3] * m.scaleFacConc[3] * m.scaleFacFlow[3] * m.numCells
     pm.conMolNStream8 = pyo.Constraint(pm.units, rule=conMolNStream8Rule)   # units: mol/s
     def conMolWStream8Rule(m, unitIdx):
         if unitIdx != 3:
             return pyo.Constraint.Skip
-        return m.molWStream8 == m.flowStream8 * (pm.densityH2OGM3 - (pm.concStream8 * pm.molweightN)) / pm.molweightH2OgMol
+        return m.molWStream8 == m.scaleFacFlow[3] * m.numCells * (m.flowOutDiluteND[3] * m.densityH2OGM3 - m.nOutDiluteND[3] * m.scaleFacConc[3] * m.molweightN) / m.molweightH2OgMol
     pm.conMolWStream8 = pyo.Constraint(pm.units, rule=conMolWStream8Rule)   # units: mol/s
 
     if returnPyomoModel:
@@ -554,18 +602,18 @@ def const_model(returnPyomoModel: bool = False):
     var1_names = ["molNStream1","molWStream1","molNStream2","molWStream2","molNStream3","molWStream3",
                   "molNStream4","molWStream4","molNStream5","molWStream5","molNStream6","molWStream6","molNStream7","molWStream7","molNStream8","molWStream8"]
     con1_names = ["conMolNMixer1","conMolWMixer1","conMolNMixer2","conMolWMixer2",
+                  "conMolNOverall","conMolWOverall",
                   "conPurityED1","conPurityED3",
-                  "conConcUBStream1", "conConcUBStream2", "conConcUBStream3", 
-                  "conConcUBStream4", "conConcUBStream5", "conConcUBStream6", 
-                  "conConcUBStream7", "conConcUBStream8"
+                  "conTonsN",
+                  "conConcUBStream1", "conConcUBStream2", "conConcUBStream3", "conConcUBStream4",
+                  "conConcUBStream5", "conConcUBStream6", "conConcUBStream7", "conConcUBStream8"
                   ]
 
 
     def _obj(m, unitIdx):
-        # tonsNTotal = (m.concOutConcentrateND[3] * m.scaleFacConc[3] * m.flowOutConcentrateND[3] * m.scaleFacFlow[3] * m.numCells * m.molweightN * (10**-6) * 7 * 365 * 86400)
-        return (m.capex[unitIdx] + m.opex1[unitIdx] + m.opex2[unitIdx]) #/ tonsNTotal
+        return (m.capex[unitIdx] + m.opex1[unitIdx] + m.opex2[unitIdx])
 
-    
+
     objs = {s: _obj for s in scenarios}
     _content = {
         'pm': pm,
