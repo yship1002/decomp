@@ -1,5 +1,6 @@
 """
 Parallel point sampling for ONE scenario (10 CPUs, BARON capped at 30 s per point) using the samplingED.py sample.
+TIGHT feasibility tolerance (AbsConFeasTol = FEAS_TOL = 1e-6); every returned solution is re-checked in Pyomo.
 
 SAMPLE  : samplingED.sampleEdMoleFlowDOF copied line for line (numpy default_rng(SEED=42), N_SAMPLES=100000):  nInH2O log-uniform (flow 15000-250000 L/d), concIn log-uniform (1366-15000 mg/L),
           cf log-uniform (1.05-30), rec uniform (0.03-0.95), rN = rec, rH2O = rec/cf, rows kept where (0 < rH2O < 1) & (rN > rH2O) & (rN < 1).
@@ -13,11 +14,14 @@ PROBLEM : min f_s(y, x_s)  s.t.  ONLY the scenario-s (second-stage, unit-local) 
 BOUNDS  : a fixed outlet outside the variable bounds of the model (M.y[name].bounds, read from the model, so they follow EDUnits_nocp.py) is labelled out_of_bound (infeasible, label inf) without a solve,
           because a fixed variable outside its bounds is not accepted by Pyomo / is infeasible by definition.  NOTE: the model derives the bounds of streams 2 and 7 (<= feed N / W) from the overall
           flowsheet balance, so for scenarios 1 and 3 this removes points whose outlet exceeds the plant feed.
-SOLVER  : BARON, MaxTime = 30 s per point, EpsR 1e-2.  optimal -> label = cost;  infeasible (proven) -> inf;  timeout -> label = last lower bound (None if none), has_incumbent flag;  error -> retried once, chunk
+SOLVER  : BARON, MaxTime = 30 s per point, EpsR 1e-2, AbsConFeasTol 1e-6; every solve starts from the same initial point.
+          "optimal" is accepted only if the loaded solution violates no constraint / bound by more than VIOL_TOL and its cost matches BARON's upper bound;
+          otherwise status "inconsistent" (feasible = null, label = null: DROP these rows in training).
+          optimal -> label = cost;  infeasible (proven) -> inf;  timeout -> labelled INFEASIBLE (feasible = false, label inf; lower_bound / upper_bound / has_incumbent still saved);  error -> retried once, chunk
           NOT recorded if it still fails (redone on resume).
 
-Output (OUT_DIR): EDUnits_nocp_<s>_pts_ED.jsonl     one line per sampled point (status, feasible, label, y = 4 outlet mol flows, q = (flow, conc, cf, rec), box = [sample index], inlet mol flows)
-                  EDUnits_nocp_<s>_pts_ED.progress  one line per finished chunk (resume: finished chunks are skipped; delete both files to start over)
+Output (OUT_DIR): EDUnits_nocp_<s>_pts_ED_tol1e-6.jsonl     one line per sampled point (status, feasible, label, y = 4 outlet mol flows, q = (flow, conc, cf, rec), box = [sample index], inlet mol flows)
+                  EDUnits_nocp_<s>_pts_ED_tol1e-6.progress  one line per finished chunk (resume: finished chunks are skipped; delete both files to start over)
 Usage:  python sample_points_ED.py <scenario 1|2|3>            ($SLURM_CPUS_PER_TASK workers, default 10)
 Test:   MAX_POINTS=50 SAMPLE_OUT=/tmp/x python sample_points_ED.py 1      (only the first MAX_POINTS of the 100000 points; the progress file records MAX_POINTS so a test run cannot be resumed as a full run)
 """
@@ -28,6 +32,7 @@ os.environ["PATH"] = os.path.dirname(sys.executable) + os.pathsep + os.environ["
 import numpy as np
 import pyomo.environ as pyo
 from pyomo.opt import TerminationCondition as TC
+from pyomo.core.expr import identify_variables
 
 # ============================== SETTINGS (edit these) ==============================
 PROBLEM_MODULE = "NSPLIB.src.instances.EDUnits_nocp.EDUnits_nocp"
@@ -38,10 +43,13 @@ N_PROC    = 10                     # worker processes (overridden by $SLURM_CPUS
 BARON_EXE = "/storage/home/hcoda1/3/jyang872/r-jscott319-0/privatemodule/baron/baron"            # missing path (e.g. local test) -> baron on PATH
 BARON_LIC = "/storage/home/hcoda1/3/jyang872/r-jscott319-0/privatemodule/baron/baronlice.txt"    # None / missing -> default
 SAMPLE_TIME = 30                   # BARON time limit (s) per point
-BARON_OPTIONS = {"MaxTime": SAMPLE_TIME, "EpsR": 1e-2, "EpsA": 1e-6, "TDo": 0, "AbsConFeasTol": 1e-2}      # same gap / feasibility tolerance as sample_points.py / pipeline.py
+FEAS_TOL  = 1e-6                   # BARON absolute constraint feasibility tolerance (the earlier data set used 1e-2)
+BARON_OPTIONS = {"MaxTime": SAMPLE_TIME, "EpsR": 1e-2, "EpsA": 1e-6, "TDo": 0, "AbsConFeasTol": FEAS_TOL}
+VIOL_TOL  = 1e-5                   # largest constraint / bound violation accepted in the returned solution
+OBJ_TOL   = 1e-2                   # largest relative difference between the solution's cost and BARON's upper bound
 CHUNK     = 100                    # points per task (unit of parallelism and of resume)
 LOG_EVERY = 60
-WALL_HOURS = 24                    # keep equal to #SBATCH -t in sample_points_ED.sbatch (env SAMPLE_WALL_HOURS overrides; 0 = no limit)
+WALL_HOURS = 12                    # keep equal to #SBATCH -t in sample_points_ED.sbatch (env SAMPLE_WALL_HOURS overrides; 0 = no limit)
 WALL_MARGIN_MIN = 10               # stop this many minutes BEFORE the limit so the run ends cleanly; submit the same command again to resume
 SCENARIO_OUTLETS = {1: [2, 3], 2: [5, 6], 3: [7, 8]}
 CONC_SECOND = {1: True, 2: False, 3: False}   # is the SECOND outlet (N_b, W_b) the concentrate?  unit1: (2 dilute, 3 concentrate); unit2: (5 conc, 6 dil); unit3: (7 conc, 8 dil)
@@ -71,7 +79,7 @@ TempfileManager.tempdir = TMP_DIR
 WALL_HOURS = float(os.environ.get("SAMPLE_WALL_HOURS", WALL_HOURS))
 DEADLINE = time.time() + WALL_HOURS * 3600 - WALL_MARGIN_MIN * 60 if WALL_HOURS > 0 else float("inf")      # workers are forked after this line, so they share it
 INSTANCE = PROBLEM_MODULE.split(".")[-1]
-DATA_FILE = os.path.join(OUT_DIR, f"{INSTANCE}_{SS}_pts_ED.jsonl"); PROG_FILE = os.path.join(OUT_DIR, f"{INSTANCE}_{SS}_pts_ED.progress")
+DATA_FILE = os.path.join(OUT_DIR, f"{INSTANCE}_{SS}_pts_ED_tol1e-6.jsonl"); PROG_FILE = os.path.join(OUT_DIR, f"{INSTANCE}_{SS}_pts_ED_tol1e-6.progress")
 names = [f"mol{x}Stream{k}" for k in SCENARIO_OUTLETS[SS] for x in "NW"]
 
 
@@ -137,22 +145,49 @@ def out_of_bound(p):
     return [n for d, n in enumerate(names) if not ((BOUNDS[n][0] is None or p[d] >= BOUNDS[n][0]) and (BOUNDS[n][1] is None or p[d] <= BOUNDS[n][1]))]
 
 
+CONS = list(M.component_data_objects(pyo.Constraint, active=True))
+CON_VARS = list({id(v): v for c in CONS for v in identify_variables(c.body)}.values())
+ALL_VARS = list(M.component_data_objects(pyo.Var))
+INIT = [v.value for v in ALL_VARS]                              # initial point, restored before every solve (results do not depend on earlier points)
+
+
+def max_violation():
+    """largest violation of any active constraint or variable bound at the loaded solution (inf if something has no value)."""
+    worst = 0.0
+    for c in CONS:
+        b = pyo.value(c.body, exception=False)
+        if b is None or not np.isfinite(b): return float("inf")
+        if c.has_lb(): worst = max(worst, pyo.value(c.lower) - b)
+        if c.has_ub(): worst = max(worst, b - pyo.value(c.upper))
+    for v in CON_VARS:
+        if v.value is None: return float("inf")
+        if v.lb is not None: worst = max(worst, v.lb - v.value)
+        if v.ub is not None: worst = max(worst, v.value - v.ub)
+    return float(worst)
+
+
 def _bnd(v):
     return float(v) if v is not None and np.isfinite(v) and abs(v) < 1e20 else None
 
 
 def solve_point(p):
-    """status: optimal | infeasible | timeout | error:*.  label = f_s at the fixed point (timeout: last lower bound)."""
+    """status: optimal | inconsistent | infeasible | timeout | error:*.  label = f_s at the fixed point (optimal only)."""
+    for v, x0 in zip(ALL_VARS, INIT):
+        if not v.fixed: v.set_value(x0, skip_validation=True)
     for n, v in zip(names, p): M.y[n].fix(float(v))
-    out = dict(status="error", label=None, f_value=None, lower_bound=None, upper_bound=None)
+    out = dict(status="error", label=None, f_value=None, lower_bound=None, upper_bound=None, max_violation=None)
     try:
         r = SOLVER.solve(M, tee=False, load_solutions=False, options=dict(SOLVE_OPTIONS)); tc = r.solver.termination_condition
         try: out["lower_bound"], out["upper_bound"] = _bnd(r.problem.lower_bound), _bnd(r.problem.upper_bound)
         except Exception: pass
         if tc in (TC.optimal, TC.globallyOptimal, TC.locallyOptimal):
-            M.solutions.load_from(r); out["status"] = "optimal"; out["f_value"] = float(pyo.value(M.f_obj.expr)); out["label"] = out["f_value"]
+            M.solutions.load_from(r)
+            f, w, ub = float(pyo.value(M.f_obj.expr)), max_violation(), out["upper_bound"]
+            out["f_value"], out["max_violation"] = f, (w if np.isfinite(w) else None)
+            if w <= VIOL_TOL and (ub is None or abs(f - ub) <= OBJ_TOL * max(abs(ub), 1.0)): out["status"], out["label"] = "optimal", f
+            else: out["status"] = "inconsistent"
         elif tc in (TC.infeasible, TC.invalidProblem): out["status"] = "infeasible"
-        else: out["status"] = "timeout"; out["label"] = out["lower_bound"]
+        else: out["status"] = "timeout"
     except Exception as e: out["status"] = "error:" + type(e).__name__
     return out
 
@@ -166,27 +201,28 @@ def do_chunk(c):
         if time.time() > DEADLINE: return c, counts, None, "deadline"
         t0 = time.time(); i = a + k
         oob = out_of_bound(P[k])
-        if oob: out = dict(status="out_of_bound", label=None, f_value=None, lower_bound=None, upper_bound=None)      # not solved
+        if oob: out = dict(status="out_of_bound", label=None, f_value=None, lower_bound=None, upper_bound=None, max_violation=None)      # not solved
         else:
             out = solve_point(P[k])
             if out["status"].startswith("error"): out = solve_point(P[k])           # one retry of a solver error
         st = out["status"]; counts[st] = counts.get(st, 0) + 1
-        # feasible (classifier label): optimal / timeout -> True, infeasible / out_of_bound -> False, error -> None
-        feas = True if st in ("optimal", "timeout") else False if st in ("infeasible", "out_of_bound") else None
+        # feasible (classifier label): optimal -> True, timeout / infeasible / out_of_bound -> False, inconsistent / error -> None
+        feas = True if st == "optimal" else False if st in ("timeout", "infeasible", "out_of_bound") else None
         rec = dict(scenario=SS, vars=names, box=[i], status=st, feasible=feas, label=(float("inf") if feas is False else out["label"]),
                    y={n: float(v) for n, v in zip(names, P[k])}, seconds=round(time.time() - t0, 3),
                    q=dict(flow=float(FLOW_IN[i]), conc=float(CONC_IN[i]), cf=float(CF_S[i]), rec=float(REC_S[i])),
                    inlet=dict(nInN=float(NIN_N[i]), nInH2O=float(NIN_W[i]), rN=float(R_N[i]), rH2O=float(R_W[i])))
         if oob: rec["out_of_bound_vars"] = oob
-        if st == "optimal": rec["label_type"] = "baron_global"
-        if st == "timeout": rec.update(label_type="lower_bound", lower_bound=out["lower_bound"], upper_bound=out["upper_bound"], has_incumbent=out["upper_bound"] is not None)
+        if st == "optimal": rec.update(label_type="baron_global", lower_bound=out["lower_bound"], upper_bound=out["upper_bound"], max_violation=out["max_violation"])
+        if st == "inconsistent": rec.update(f_value=out["f_value"], lower_bound=out["lower_bound"], upper_bound=out["upper_bound"], max_violation=out["max_violation"])
+        if st == "timeout": rec.update(lower_bound=out["lower_bound"], upper_bound=out["upper_bound"], has_incumbent=out["upper_bound"] is not None)
         lines.append(json.dumps(rec))
     if any(kk.startswith("error") for kk in counts): return c, counts, None, "error"
     return c, counts, lines, "ok"
 
 
 def _sig():
-    return dict(n_samples=N_SAMPLES, seed=SEED, n_total=N_TOTAL, chunk_size=CHUNK, max_time=SAMPLE_TIME, bounds={n: list(BOUNDS[n]) for n in names})
+    return dict(n_samples=N_SAMPLES, seed=SEED, n_total=N_TOTAL, chunk_size=CHUNK, max_time=SAMPLE_TIME, feas_tol=FEAS_TOL, timeout_feasible=False, bounds={n: list(BOUNDS[n]) for n in names})
 
 
 def read_done():
@@ -205,7 +241,7 @@ def main():
     tot = {}
     for cnt in done.values():
         for k, v in cnt.items(): tot[k] = tot.get(k, 0) + v
-    print(f"[points-ED] scenario {SS}: {N_TOTAL} samplingED points (seed {SEED}), {N_CHUNKS} chunks of {CHUNK}, {len(done)} done, {N_PROC} processes, BARON MaxTime {SAMPLE_TIME}s; "
+    print(f"[points-ED] scenario {SS}: {N_TOTAL} samplingED points (seed {SEED}), {N_CHUNKS} chunks of {CHUNK}, {len(done)} done, {N_PROC} processes, BARON MaxTime {SAMPLE_TIME}s, AbsConFeasTol {FEAS_TOL:g}; "
           f"{N_FIRST_OFF} first-stage constraints OFF, {N_SCEN_ON} scenario-{SS} constraints ON; fixed-variable bounds {BOUNDS}", flush=True)
     t_all = t_log = time.time(); k = 0; n_skip = {}
     fd, fp = open(DATA_FILE, "a"), open(PROG_FILE, "a")
