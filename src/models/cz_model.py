@@ -187,6 +187,12 @@ class CaoZavalaAlgo(DecompAlgo):
 
             results = self.solver.solve(self.model.aux_models['lbd'][s],**kwargs)
             combined_results[s] = {"solveresult":results,"y_optimal":{k:v.value for k,v in self.model.aux_models['lbd'][s].y.items()}}
+            # an infeasible scenario makes the whole first-stage node infeasible:
+            # do not solve the remaining scenarios
+            if results.solver.termination_condition in (TerminationCondition.infeasible,
+                                                         TerminationCondition.infeasibleOrUnbounded):
+                logger_lbd.info(f"\tScenario {s} is infeasible, skip the remaining scenarios.")
+                break
             if results['Problem'][0]['Lower bound'] == float("inf"):
                 print("Lower bound is infinity, return infinity.")
                 break
@@ -212,9 +218,7 @@ class CaoZavalaAlgo(DecompAlgo):
                 # terminate the lower bounding in advance
                 #node.record_sol(results, 'lbd',s=scenario)
                 logger_lbd.info(f"\tDone.")
-                #self.total_cpu_time += results.solver.time
-                
-                #return lbd
+
             # optimal
             elif check_optimal_termination(results):
                 logger_lbd.info("\tSolution is optimal.")

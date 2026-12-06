@@ -239,6 +239,9 @@ class DecompAlgo(ABC):
         bt_all (bool): Whether to run bound tightening for all nodes. default false.
         bt_alg (BoundTightenAlgo): The BT algorithm instance.
         bt_init (bool): Whether to run bound tightening at the root node. default false.
+        bt_method (str): 'full' (default) for OBBT on the full-space model, or
+            'scenario' for scenario-wise OBBT (root node only).
+        bt_rounds (int): Maximum passes of scenario-wise OBBT. default 1.
         model (DecompModel): The problem model instance.
         iter (int): The iteration number.
         node_idx_min_lbd (int): The B&B node index with the min. lower bound.
@@ -271,9 +274,19 @@ class DecompAlgo(ABC):
         self.bt_init = bt_init
         # BT algorithm instance
         self.bt_alg = None
+        bt_method = kwargs.get('bt_method', 'full')
+        if bt_method not in ('full', 'scenario'):
+            raise ValueError(f"Unknown bt_method: {bt_method}")
+        if bt_method == 'scenario' and bt_all:
+            raise ValueError("Scenario OBBT only supports the root node (bt_init).")
         if bt_init or bt_all:
-            from src.models.bound_tighten import BoundTightenAlgo
-            self.bt_alg = BoundTightenAlgo(model, self.solver)
+            if bt_method == 'scenario':
+                from src.models.bound_tighten_scenario import ScenarioBoundTightenAlgo
+                self.bt_alg = ScenarioBoundTightenAlgo(
+                    model, rounds=kwargs.get('bt_rounds', 1))
+            else:
+                from src.models.bound_tighten import BoundTightenAlgo
+                self.bt_alg = BoundTightenAlgo(model, self.solver)
 
         root = BranchBoundNode(model.y_bound) # type: ignore
         self.node_list = BranchBoundNodeList(root)
@@ -497,8 +510,6 @@ class DecompAlgo(ABC):
         if kwargs.get('pseudo', False):
             branching_idx = self.bb_heuristic.get_branching_idx(node)
 
-        print(f"branching on {branching_idx} with rel width {width[branching_idx]:.4f}")
-        print(f"current bound on {branching_idx} is [{bound[branching_idx][0]:.4f}, {bound[branching_idx][1]:.4f}]")
         # partition on the calculated dimension
         node.partition(branching_idx)
 
