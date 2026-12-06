@@ -53,7 +53,7 @@ def crude():
         binary_y_val[f'pickCrude[{i}]'] = 1
     m.fix_binary_y(binary_y_val)
 
-    return m, 'baron', dict(max_iter=1e5, max_time=MAX_TIME, tol=1e-2,
+    return m, 'baron', dict(max_iter=1e5, max_time=MAX_TIME, tol=1e-3,
                             ubd_local_solve=1, ubd_midpt_fix=0,
                             ubd_provided=-18350.146929613762)
 
@@ -61,7 +61,7 @@ def crude():
 def ex844():
     from NSPLIB.src.instances.ex8_4_4.ex8_4_4_SP import const_model
     m = _cz_model(const_model())
-    return m, 'baron', dict(max_iter=1e8, max_time=MAX_TIME, tol=1e-2,
+    return m, 'baron', dict(max_iter=1e8, max_time=MAX_TIME, tol=1e-3,
                             ubd_midpt_fix=0, ubd_local_solve=0,
                             ubd_provided=0.33272286571778786)
 
@@ -76,7 +76,7 @@ def pooling():
         binary_y_val[name] = 1
     m.fix_binary_y(binary_y_val)
 
-    return m, 'baron', dict(max_iter=1e8, max_time=MAX_TIME, tol=1e-2,
+    return m, 'baron', dict(max_iter=1e8, max_time=MAX_TIME, tol=1e-3,
                             ubd_midpt_fix=0, ubd_local_solve=0,
                             ubd_provided=-1338.2471283376406)
 
@@ -84,7 +84,7 @@ def pooling():
 def process():
     from NSPLIB.src.instances.process.process_SP import const_model
     m = _cz_model(const_model())
-    return m, 'baron', dict(max_iter=1e8, max_time=MAX_TIME, tol=1e-2,
+    return m, 'baron', dict(max_iter=1e8, max_time=MAX_TIME, tol=1e-3,
                             ubd_midpt_fix=0, ubd_local_solve=0,
                             ubd_provided=-1126.4218270121305)
 
@@ -92,7 +92,7 @@ def process():
 def tanksize():
     from NSPLIB.src.instances.tanksize.tanksize import const_model
     m = _cz_model(const_model())
-    return m, 'baron', dict(max_iter=1e8, max_time=MAX_TIME, tol=1e-2,
+    return m, 'baron', dict(max_iter=1e8, max_time=MAX_TIME, tol=1e-3,
                             ubd_midpt_fix=1, ubd_local_solve=1,
                             ubd_provided=0.9030394623070541)
 

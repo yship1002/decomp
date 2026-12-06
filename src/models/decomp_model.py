@@ -335,6 +335,8 @@ class DecompAlgo(ABC):
 
         counter=0
         gap = self.res.get_gap()
+        # time spent on the initialization (root bounds, strong branching, OBBT)
+        total_wall_time = perf_counter() - start_time
         #tol_list=np.logspace(-1,-4, num=100)
         while gap>tol:
             if self.node_list.is_empty():
@@ -403,8 +405,13 @@ class DecompAlgo(ABC):
 
         logger_sbb.info("=" * 80 + "\n\n")
 
+        # the gap was closed at the root, the loop never ran
+        if self.res.status == '' and gap <= tol:
+            self.res.status = 'optimal'
+
         # record solution
-        self.res.record_sol(self.model.origin_model, self.node_list) # type: ignore
+        self.res.record_sol(self.model.origin_model, self.node_list,
+                            total_cpu_time=self.total_cpu_time) # type: ignore
 
         # summary
         self._sol_summary(total_wall_time) # type: ignore
@@ -810,7 +817,8 @@ class SBBResult:
 
         self.acc_wall_time.append(total_time)
 
-    def record_sol(self, origin_model: ConcreteModel, node_list: BranchBoundNodeList):
+    def record_sol(self, origin_model: ConcreteModel, node_list: BranchBoundNodeList,
+                   total_cpu_time: float = 0.):
         """
         Record final solution.
         args:
@@ -836,7 +844,8 @@ class SBBResult:
             'lbd': node_list.get_time('lbd'),
             'ubd': node_list.get_time('ubd'),
             'bt': node_list.get_time('bt'),
-            'total': self.acc_cpu_time[-1]
+            # the list is empty if the gap was closed at the root
+            'total': self.acc_cpu_time[-1] if self.acc_cpu_time else total_cpu_time
         }
 
     @property
