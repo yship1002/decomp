@@ -11,7 +11,7 @@ variants differ only in the root OBBT. Scenario OBBT always uses BARON, also for
 the models whose branch and bound uses Gurobi.
 
 Output: the log goes to stdout, the solved algorithm object to
-results_obbt/<model>_<variant>.pkl.
+<model>_<variant>.pkl in $OBBT_OUT (default results_obbt/).
 
 Set the environment variable MAX_TIME (seconds) to shorten a run for testing.
 """
@@ -23,7 +23,7 @@ import dill
 
 from src.models.cz_model import CaoZavalaModel, CaoZavalaAlgo
 
-OUT_DIR = Path(__file__).resolve().parent / 'results_obbt'
+OUT_DIR = Path(os.environ.get('OBBT_OUT', Path(__file__).resolve().parent / 'results_obbt'))
 DAY = 3600 * 24
 
 
@@ -132,7 +132,7 @@ def main():
                         bt_method='scenario', bt_rounds=1)
     alg.solve(**solve_args)
 
-    OUT_DIR.mkdir(exist_ok=True)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
     out = OUT_DIR / f'{name}_{variant}.pkl'
     with open(out, 'wb') as f:
         dill.dump(alg, f)

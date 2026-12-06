@@ -6,7 +6,7 @@
 #SBATCH --mem-per-cpu=8G
 #SBATCH -t8:00:00                                     # longest solver limit is 24 h
 #SBATCH -qinferno
-#SBATCH --output=/storage/project/r-jscott319-0/decomp_srun/%x_%A_%a.out
+#SBATCH --output=/storage/project/r-jscott319-0/jyang872/decomp_srun/%x_%A_%a.out
 #SBATCH --mail-type=END,FAIL
 #SBATCH --mail-user=jyang872@gatech.edu
 
@@ -31,6 +31,8 @@ VARIANT=${VARIANTS[$((SLURM_ARRAY_TASK_ID % 2))]}
 module load anaconda3
 conda activate pyomo-binder
 export PATH="/storage/home/hcoda1/3/jyang872/r-jscott319-0/privatemodule/baron:$PATH"   # baron and baronlice.txt
+export OBBT_OUT=/storage/project/r-jscott319-0/jyang872/decomp_srun   # where the .pkl files go
+mkdir -p "$OBBT_OUT"
 cd "$SLURM_SUBMIT_DIR"
 which python baron
 echo "job ${SLURM_ARRAY_TASK_ID}: ${MODEL} ${VARIANT}"
