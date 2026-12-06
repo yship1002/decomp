@@ -71,7 +71,7 @@ def fleccs():
     from NSPLIB.src.instances.FLECCS.src.pyomo_model.model import const_model
     m = _cz_model(const_model(n_day=7, week_diff=52))
     return m, 'gurobi', dict(max_iter=1e8, max_time=3600 * 12, tol=1e-3,
-                             ubd_midpt_fix=1, ubd_local_solve=0)
+                             ubd_midpt_fix=1, ubd_local_solve=0,ubd_provided=-4.9446E+08)
 
 
 def pooling():
@@ -102,7 +102,7 @@ def poutil():
     from NSPLIB.src.instances.poutil.poutil_SP import const_model
     m = _cz_model(const_model())
     return m, 'gurobi', dict(max_iter=1e8, max_time=3600 * 12, tol=1e-3,
-                             ubd_midpt_fix=1, ubd_local_solve=1)
+                             ubd_midpt_fix=1, ubd_local_solve=1,ubd_provided=266187.5332404778)
 
 
 def process():

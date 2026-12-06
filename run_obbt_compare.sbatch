@@ -2,11 +2,11 @@
 #SBATCH -Jobbt_compare
 #SBATCH --array=0-11                                   # 6 models x (obbt, noobbt), one job each
 #SBATCH --account=gts-jscott319
-#SBATCH -N1 --ntasks-per-node=1 --cpus-per-task=4      # solves are serial; the extra cores are for Gurobi threads
+#SBATCH -N1 --ntasks-per-node=1      # solves are serial; the extra cores are for Gurobi threads
 #SBATCH --mem-per-cpu=8G
-#SBATCH -t26:00:00                                     # longest solver limit is 24 h
+#SBATCH -t8:00:00                                     # longest solver limit is 24 h
 #SBATCH -qinferno
-#SBATCH --output=/storage/project/r-jscott319-0/jyang872/decomp_srun/%x_%A_%a.out
+#SBATCH --output=/storage/project/r-jscott319-0/decomp_srun/%x_%A_%a.out
 #SBATCH --mail-type=END,FAIL
 #SBATCH --mail-user=jyang872@gatech.edu
 
