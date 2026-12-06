@@ -10,7 +10,7 @@
 #SBATCH --mail-type=END,FAIL
 #SBATCH --mail-user=jyang872@gatech.edu
 
-# usage (from the project folder):
+# usage (can be submitted from any folder):
 #   sbatch run_obbt_compare.sbatch                    all 12 jobs
 #   sbatch --array=10,11 run_obbt_compare.sbatch      one model only (here process)
 #   MAX_TIME=300 sbatch -t1:00:00 run_obbt_compare.sbatch      short trial of all 12
@@ -33,7 +33,7 @@ conda activate pyomo-binder
 export PATH="/storage/home/hcoda1/3/jyang872/r-jscott319-0/privatemodule/baron:$PATH"   # baron and baronlice.txt
 export OBBT_OUT=/storage/project/r-jscott319-0/jyang872/decomp_srun   # where the .pkl files go
 mkdir -p "$OBBT_OUT"
-cd "$SLURM_SUBMIT_DIR"
+cd /storage/project/r-jscott319-0/jyang872/decomp   # project folder, not the submit directory
 which python baron
 echo "job ${SLURM_ARRAY_TASK_ID}: ${MODEL} ${VARIANT}"
 python -u run_obbt_compare.py "$MODEL" "$VARIANT"
