@@ -42,6 +42,10 @@ class bb_heuristic:
         while iterator<len(node.bound):
             print("Variable index:", iterator)
             y_idx=list(node.bound.keys())[iterator]
+            # a fixed variable cannot be branched on (same threshold as get_branching_idx)
+            if node.bound[y_idx][1] - node.bound[y_idx][0] < 1e-5:
+                iterator+=1
+                continue
             left_improve=0
             right_improve=0
             left_y_bound = node.bound.copy()
