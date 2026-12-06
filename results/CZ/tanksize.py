@@ -46,8 +46,7 @@ def main():
     m = CaoZavalaModel.from_sto_m(sto_m)
     m.build()
     alg = CaoZavalaAlgo(m, solver='baron')
-    #alg.solve(max_iter=1e8, max_time=3600*12, tol=1e-3,ubd_midpt_fix=1,ubd_local_solve=1,ubd_provided=0.9030394623070541) #JY:relative tolerance
-    alg.solve(max_iter=1e8, max_time=3600*12, tol=1e-3,ubd_midpt_fix=1,ubd_local_solve=1)
+    alg.solve(max_iter=1e8, max_time=3600*12, tol=1e-3,ubd_midpt_fix=1,ubd_local_solve=1,ubd_provided=0.9030394623070541) #JY:relative tolerance
     with open('/storage/home/hcoda1/3/jyang872/p-jscott319-0/DecompConv/data/tanksize.pkl', 'wb') as f:
         dill.dump(alg, f)
 if __name__ == '__main__':

@@ -441,9 +441,10 @@ class DecompAlgo(ABC):
 
         root = self.node_list.root
 
-        # bound tightening
-        if self.bt_init or self.bt_all:
+        use_sb = kwargs.get('pseudo', False)
+        use_bt = self.bt_init or self.bt_all
 
+        def _root_bound_tightening():
             logger_sbb.info("Bound tightening...")
             self.bt_alg.tighten_bound(root) # type: ignore
             # update the stored y_bound
@@ -451,12 +452,26 @@ class DecompAlgo(ABC):
             self.total_cpu_time += self.bt_alg.cpu_time # type: ignore
             logger_sbb.info("Done.")
 
+        # without strong branching: bound tightening first, then root bounds
+        if use_bt and not use_sb:
+            _root_bound_tightening()
+
         # calculate initial bounds
         self.calc_ubd(root, **kwargs)
 
         self.calc_lbd(root,**kwargs)
-        if kwargs.get('pseudo', False):
+
+        if use_sb:
+            # strong branching on the original root box
             root=self.bb_heuristic.strong_branching(root,given_ubd)
+            if use_bt:
+                # then bound tightening, and the root bounds on the tightened box
+                _root_bound_tightening()
+                # record_sol adds up the scenario bounds, so reset the node first
+                root.lbd = 0
+                root.ubd = 0
+                self.calc_ubd(root, **kwargs)
+                self.calc_lbd(root, **kwargs)
         self.res.add_ubd(min(root.ubd, given_ubd))
         self.res.add_lbd(root.lbd)
         self.res.get_gap()

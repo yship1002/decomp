@@ -4,7 +4,7 @@ Compare CZ with and without scenario-wise OBBT at the root node.
 Usage (from the project folder):
     python run_obbt_compare.py <model> <obbt|noobbt>
 
-    model: crude, ex844, fleccs, pooling, poutil, process
+    model: crude, ex844, pooling, process, tanksize
 
 The settings of every model are copied from its script in results/CZ, so the two
 variants differ only in the root OBBT. Scenario OBBT always uses BARON, also for
@@ -16,6 +16,7 @@ Output: the log goes to stdout, the solved algorithm object to
 Set the environment variable MAX_TIME (seconds) to shorten a run for testing.
 """
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -24,7 +25,15 @@ import dill
 from src.models.cz_model import CaoZavalaModel, CaoZavalaAlgo
 
 OUT_DIR = Path(os.environ.get('OBBT_OUT', Path(__file__).resolve().parent / 'results_obbt'))
-DAY = 3600 * 24
+MAX_TIME = 3600 * 8
+
+
+class OutOfTime(BaseException):
+    """Raised by the signal handler shortly before SLURM kills the job."""
+
+
+def _on_signal(signum, frame):
+    raise OutOfTime(f'received signal {signum}')
 
 
 def _cz_model(sto_m):
@@ -44,17 +53,7 @@ def crude():
         binary_y_val[f'pickCrude[{i}]'] = 1
     m.fix_binary_y(binary_y_val)
 
-    eps = 0.5
-    center = {2: 150.87595641747944, 3: 201.29570746971186,
-              4: 56.18456149457359, 8: 162.2466500589715,
-              10: 18.848116800048512}
-    y_bound = m.y_bound
-    for i in range(1, 11):
-        c = center.get(i)
-        y_bound[f'crudeQuantity[{i}]'] = (0, 0) if c is None else (c - eps, c + eps)
-    m.update_y_bound(y_bound)
-
-    return m, 'baron', dict(max_iter=1e5, max_time=DAY, tol=1e-4,
+    return m, 'baron', dict(max_iter=1e5, max_time=MAX_TIME, tol=1e-2,
                             ubd_local_solve=1, ubd_midpt_fix=0,
                             ubd_provided=-18350.146929613762)
 
@@ -62,16 +61,9 @@ def crude():
 def ex844():
     from NSPLIB.src.instances.ex8_4_4.ex8_4_4_SP import const_model
     m = _cz_model(const_model())
-    return m, 'baron', dict(max_iter=1e8, max_time=DAY, tol=1e-3,
+    return m, 'baron', dict(max_iter=1e8, max_time=MAX_TIME, tol=1e-2,
                             ubd_midpt_fix=0, ubd_local_solve=0,
                             ubd_provided=0.33272286571778786)
-
-
-def fleccs():
-    from NSPLIB.src.instances.FLECCS.src.pyomo_model.model import const_model
-    m = _cz_model(const_model(n_day=7, week_diff=52))
-    return m, 'gurobi', dict(max_iter=1e8, max_time=3600 * 12, tol=1e-3,
-                             ubd_midpt_fix=1, ubd_local_solve=0,ubd_provided=-4.9446E+08)
 
 
 def pooling():
@@ -84,36 +76,28 @@ def pooling():
         binary_y_val[name] = 1
     m.fix_binary_y(binary_y_val)
 
-    eps = 3
-    center = {'A[1]': 300.0, 'A[2]': 201.92127476313524, 'A[5]': 245.18105081826008,
-              'S[1]': 247.10232558139526, 'S[4]': 500.0}
-    y_bound = {k: (v - eps, v + eps) for k, v in center.items()}
-    for name in ('A[3]', 'A[4]', 'S[2]', 'S[3]'):
-        y_bound[name] = (0.0, 0.0)
-    order = ['A[1]', 'A[2]', 'A[3]', 'A[4]', 'A[5]', 'S[1]', 'S[2]', 'S[3]', 'S[4]']
-    m.update_y_bound({k: y_bound[k] for k in order})
-
-    return m, 'baron', dict(max_iter=1e8, max_time=DAY, tol=1e-3,
+    return m, 'baron', dict(max_iter=1e8, max_time=MAX_TIME, tol=1e-2,
                             ubd_midpt_fix=0, ubd_local_solve=0,
                             ubd_provided=-1338.2471283376406)
-
-
-def poutil():
-    from NSPLIB.src.instances.poutil.poutil_SP import const_model
-    m = _cz_model(const_model())
-    return m, 'gurobi', dict(max_iter=1e8, max_time=3600 * 12, tol=1e-3,
-                             ubd_midpt_fix=1, ubd_local_solve=1,ubd_provided=266187.5332404778)
 
 
 def process():
     from NSPLIB.src.instances.process.process_SP import const_model
     m = _cz_model(const_model())
-    return m, 'baron', dict(max_iter=1e8, max_time=DAY, tol=1e-3,
+    return m, 'baron', dict(max_iter=1e8, max_time=MAX_TIME, tol=1e-2,
                             ubd_midpt_fix=0, ubd_local_solve=0,
                             ubd_provided=-1126.4218270121305)
 
 
-MODELS = {f.__name__: f for f in (crude, ex844, fleccs, pooling, poutil, process)}
+def tanksize():
+    from NSPLIB.src.instances.tanksize.tanksize import const_model
+    m = _cz_model(const_model())
+    return m, 'baron', dict(max_iter=1e8, max_time=MAX_TIME, tol=1e-2,
+                            ubd_midpt_fix=1, ubd_local_solve=1,
+                            ubd_provided=0.9030394623070541)
+
+
+MODELS = {f.__name__: f for f in (crude, ex844, pooling, process, tanksize)}
 VARIANTS = ('obbt', 'noobbt')
 
 
@@ -127,16 +111,32 @@ def main():
     if 'MAX_TIME' in os.environ:
         solve_args['max_time'] = float(os.environ['MAX_TIME'])
 
+    solve_args['pseudo'] = True   # strong branching at the root + pseudo-cost branching
+
     print(f"model {name}, variant {variant}, solver {solver}, {solve_args}", flush=True)
     alg = CaoZavalaAlgo(m, solver=solver, bt_init=variant == 'obbt',
                         bt_method='scenario', bt_rounds=1)
-    alg.solve(**solve_args)
+
+    # SLURM warns shortly before the walltime ends (see the sbatch file); the
+    # finally block then still writes the pkl with the state reached so far.
+    signal.signal(signal.SIGUSR1, _on_signal)
+    signal.signal(signal.SIGTERM, _on_signal)
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     out = OUT_DIR / f'{name}_{variant}.pkl'
-    with open(out, 'wb') as f:
-        dill.dump(alg, f)
-    print(f"saved {out}")
+    try:
+        alg.solve(**solve_args)
+    except OutOfTime as e:
+        print(f"solve interrupted ({e}), saving the current state", flush=True)
+    finally:
+        # ignore further signals so that the dump is not interrupted
+        signal.signal(signal.SIGUSR1, signal.SIG_IGN)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        tmp = out.with_suffix('.pkl.tmp')
+        with open(tmp, 'wb') as f:
+            dill.dump(alg, f)
+        tmp.replace(out)
+        print(f"saved {out}", flush=True)
 
 
 if __name__ == '__main__':
