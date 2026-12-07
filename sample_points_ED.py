@@ -1,13 +1,20 @@
 """
-Parallel point sampling for ONE scenario (10 CPUs, BARON capped at 30 s per point) using the samplingED.py sample.
+Parallel point sampling for ONE scenario (10 CPUs, BARON capped at 30 s per point) on the flowsheet's 5 free variables.
 TIGHT feasibility tolerance (AbsConFeasTol = FEAS_TOL = 1e-6); every returned solution is re-checked in Pyomo.
 
-SAMPLE  : samplingED.sampleEdMoleFlowDOF copied line for line (numpy default_rng(SEED=42), N_SAMPLES=100000):  nInH2O log-uniform (flow 15000-250000 L/d), concIn log-uniform (1366-15000 mg/L),
-          cf log-uniform (1.05-30), rec uniform (0.03-0.95), rN = rec, rH2O = rec/cf, rows kept where (0 < rH2O < 1) & (rN > rH2O) & (rN < 1).
-          N_SAMPLES MUST stay 100000 and SEED 42 to reproduce samplingED's points (the arrays are drawn one after another, so a different N gives different points).
-OUTLETS : the 4 outlet mol flows of the unit of scenario s are back-calculated from the unit INLET (nInN, nInH2O) exactly as in samplingED's DOF definition:
-              concentrate: N_c = rN * nInN,  W_c = rH2O * nInH2O        dilute: N_d = nInN - N_c,  W_d = nInH2O - W_c
-          and FIXED in the model: scenario 1 -> streams (2 dilute, 3 concentrate); scenario 2 -> (5 concentrate, 6 dilute); scenario 3 -> (7 concentrate, 8 dilute).
+SAMPLE  : FLOWSHEET sampling, the SAME points for all three scenarios (same seed).  With the first-stage constraints of EDUnits_nocp
+          and each unit's mass balance (inlet = concentrate + dilute) all 16 stream flows y follow from 5 free variables:
+              N7 = fixed by conTonsN,  N2 = N_feed - N7,  W2 = W_feed - W7          (overall balances)
+              N3 = N7 + N6, W3 = W7 + W6   (mixer 1 + unit 1),   N5 = N7 + N8, W5 = W7 + W8   (unit 3)
+              N1 = N_feed + N6, W1 = W_feed + W6   (mixer 1),    N4 = N3 + N8, W4 = W3 + W8   (mixer 2)
+          free:  W7 UNIFORM on the interval the stream-7 constraints allow (purity >= 30000, cap <= 40000 mg/L);
+                 recycles N6, W6, N8, W8 LOG-UNIFORM between their ORIGINAL variable bounds (M.y bounds).
+          Feed, N7 and the W7 interval are read from the model's (linear) first-stage constraints.  A draw is kept only if all 16 y lie
+          inside their bounds and ALL first-stage constraints hold (tolerance FS_TOL); draws continue until N_SAMPLES are kept.
+          Every first-stage-feasible design with balanced units (including the global optimum) can be drawn; a point that is not
+          balanced or not first-stage feasible can never be part of a feasible design, so nothing feasible is excluded.
+OUTLETS : scenario s fixes its unit's 4 outlets from the point: scenario 1 -> streams (2 dilute, 3 concentrate);
+          scenario 2 -> (5 concentrate, 6 dilute); scenario 3 -> (7 concentrate, 8 dilute).  Record k of every scenario is the same flowsheet point.
 PROBLEM : min f_s(y, x_s)  s.t.  ONLY the scenario-s (second-stage, unit-local) constraints.  The FIRST-STAGE constraints (mixers, purity specs, concentration caps, overall balances) are
           DEACTIVATED: a sampled first-stage point is only mapped to its objective, whether it satisfies the first-stage constraints is irrelevant for the training label.
           The remaining first-stage variables (inlet stream etc.) and x_s are free.
@@ -20,8 +27,9 @@ SOLVER  : BARON, MaxTime = 30 s per point, EpsR 1e-2, AbsConFeasTol 1e-6; every 
           optimal -> label = cost;  infeasible (proven) -> inf;  timeout -> labelled INFEASIBLE (feasible = false, label inf; lower_bound / upper_bound / has_incumbent still saved);  error -> retried once, chunk
           NOT recorded if it still fails (redone on resume).
 
-Output (OUT_DIR): EDUnits_nocp_<s>_pts_ED_tol1e-6.jsonl     one line per sampled point (status, feasible, label, y = 4 outlet mol flows, q = (flow, conc, cf, rec), box = [sample index], inlet mol flows)
-                  EDUnits_nocp_<s>_pts_ED_tol1e-6.progress  one line per finished chunk (resume: finished chunks are skipped; delete both files to start over)
+Output (OUT_DIR): EDUnit_S<s>.jsonl     one line per sampled point (status, feasible, label, y = 4 outlet mol flows, dof = the 5 free variables,
+                                        q = unit (flow, conc, cf, rec), box = [sample index, same for all scenarios], inlet mol flows)
+                  EDUnit_S<s>.progress  one line per finished chunk (resume: finished chunks are skipped; delete both files to start over)
 Usage:  python sample_points_ED.py <scenario 1|2|3>            ($SLURM_CPUS_PER_TASK workers, default 10)
 Test:   MAX_POINTS=50 SAMPLE_OUT=/tmp/x python sample_points_ED.py 1      (only the first MAX_POINTS of the 100000 points; the progress file records MAX_POINTS so a test run cannot be resumed as a full run)
 """
@@ -37,8 +45,8 @@ from pyomo.core.expr import identify_variables
 # ============================== SETTINGS (edit these) ==============================
 PROBLEM_MODULE = "NSPLIB.src.instances.EDUnits_nocp.EDUnits_nocp"
 OUT_DIR   = "/storage/home/hcoda1/3/jyang872/r-jscott319-0/decomp_srun"
-N_SAMPLES = 100000                 # samplingED.py N_SAMPLES (do not change if the points must equal samplingED's)
-SEED      = 42                     # samplingED.py SEED
+N_SAMPLES = 100000                 # KEPT flowsheet points (inside all y bounds and first-stage feasible); the same points for every scenario
+SEED      = 42
 N_PROC    = 10                     # worker processes (overridden by $SLURM_CPUS_PER_TASK)
 BARON_EXE = "/storage/home/hcoda1/3/jyang872/r-jscott319-0/privatemodule/baron/baron"            # missing path (e.g. local test) -> baron on PATH
 BARON_LIC = "/storage/home/hcoda1/3/jyang872/r-jscott319-0/privatemodule/baron/baronlice.txt"    # None / missing -> default
@@ -53,13 +61,9 @@ WALL_HOURS = 12                    # keep equal to #SBATCH -t in sample_points_E
 WALL_MARGIN_MIN = 10               # stop this many minutes BEFORE the limit so the run ends cleanly; submit the same command again to resume
 SCENARIO_OUTLETS = {1: [2, 3], 2: [5, 6], 3: [7, 8]}
 CONC_SECOND = {1: True, 2: False, 3: False}   # is the SECOND outlet (N_b, W_b) the concentrate?  unit1: (2 dilute, 3 concentrate); unit2: (5 conc, 6 dil); unit3: (7 conc, 8 dil)
-# samplingED.py constants and bounds
 MOLW_N, RHO_H2O, MOLW_H2O = 14.0067, 1e6, 18.015
 C_H2O = RHO_H2O / MOLW_H2O
-FLOW_MIN, FLOW_MAX = 15000.0, 250000.0           # L/d
-CONC_MIN, CONC_MAX = 1366.0, 15000.0             # mg/L
-CF_MIN, CF_MAX = 1.05, 30.0
-REC_MIN, REC_MAX = 0.03, 0.95
+FS_TOL = 1e-9                      # first-stage constraint tolerance when accepting a sampled flowsheet point
 # ====================================================================================
 
 SS = int(sys.argv[1]) if len(sys.argv) > 1 else 1
@@ -79,41 +83,12 @@ TempfileManager.tempdir = TMP_DIR
 WALL_HOURS = float(os.environ.get("SAMPLE_WALL_HOURS", WALL_HOURS))
 DEADLINE = time.time() + WALL_HOURS * 3600 - WALL_MARGIN_MIN * 60 if WALL_HOURS > 0 else float("inf")      # workers are forked after this line, so they share it
 INSTANCE = PROBLEM_MODULE.split(".")[-1]
-DATA_FILE = os.path.join(OUT_DIR, f"{INSTANCE}_{SS}_pts_ED_tol1e-6.jsonl"); PROG_FILE = os.path.join(OUT_DIR, f"{INSTANCE}_{SS}_pts_ED_tol1e-6.progress")
+DATA_FILE = os.path.join(OUT_DIR, f"EDUnit_S{SS}.jsonl"); PROG_FILE = os.path.join(OUT_DIR, f"EDUnit_S{SS}.progress")
 names = [f"mol{x}Stream{k}" for k in SCENARIO_OUTLETS[SS] for x in "NW"]
 
 
-# ---------------------------------------------------------------- the samplingED sample
-def sample_ed_mole_flow_dof(n, seed):
-    """samplingED.sampleEdMoleFlowDOF, copied line for line."""
-    rng = np.random.default_rng(seed)
-    v_in_min, v_in_max = FLOW_MIN / (1000 * 86400), FLOW_MAX / (1000 * 86400)
-    n_in_h2o = 10 ** rng.uniform(np.log10(v_in_min * C_H2O), np.log10(v_in_max * C_H2O), n)
-    conc_in = 10 ** rng.uniform(np.log10(CONC_MIN), np.log10(CONC_MAX), n)           # mg/L
-    n_in_n = conc_in * n_in_h2o / (C_H2O * MOLW_N)
-    cf = 10 ** rng.uniform(np.log10(CF_MIN), np.log10(CF_MAX), n)
-    rec = rng.uniform(REC_MIN, REC_MAX, n)
-    r_n = rec
-    r_h2o = rec / cf
-    valid = (r_h2o > 0) & (r_h2o < 1) & (r_n > r_h2o) & (r_n < 1)
-    return n_in_n, n_in_h2o, r_n, r_h2o, valid
-
-
-_nN, _nW, _rN, _rW, _valid = sample_ed_mole_flow_dof(N_SAMPLES, SEED)
-_mask = _valid & np.isfinite(_rN) & np.isfinite(_rW)
-NIN_N, NIN_W, R_N, R_W = _nN[_mask], _nW[_mask], _rN[_mask], _rW[_mask]
-N_TOTAL = len(NIN_N) if MAX_POINTS is None else min(MAX_POINTS, len(NIN_N))
-N_CHUNKS = (N_TOTAL + CHUNK - 1) // CHUNK
-FLOW_IN = NIN_W / C_H2O * 1000 * 86400                      # L/d   (samplingED.moleToVolumetric)
-CONC_IN = NIN_N / (NIN_W / C_H2O) * MOLW_N                   # mg/L
-CF_S, REC_S = R_N / R_W, R_N                                 # cf = rN / rH2O, rec = rN
-
-
-def to_outlets(a, b):
-    """points a..b-1 -> (b-a, 4) outlet mol flows in the order of SCENARIO_OUTLETS[SS]:  (dilute N, W, concentrate N, W) if CONC_SECOND else (concentrate N, W, dilute N, W)."""
-    nc, wc = R_N[a:b] * NIN_N[a:b], R_W[a:b] * NIN_W[a:b]
-    nd, wd = NIN_N[a:b] - nc, NIN_W[a:b] - wc
-    return np.stack([nd, wd, nc, wc] if CONC_SECOND[SS] else [nc, wc, nd, wd], axis=1)
+def log_uniform(rng, lo_hi, n):
+    return 10 ** rng.uniform(np.log10(lo_hi[0]), np.log10(lo_hi[1]), n)
 
 
 # ---------------------------------------------------------------- model: scenario-s constraints only
@@ -129,10 +104,11 @@ def build_model():
     for c in SC1: c.deactivate()                                                      # NO first-stage constraints
     for t in scenarios:
         for c in SC[t]: c.activate() if t == SS else c.deactivate()
-    return sm, m, len(SC1), len(SC[SS])
+    return sm, m, SC1, len(SC[SS])
 
 
-SM, M, N_FIRST_OFF, N_SCEN_ON = build_model()
+SM, M, FIRST_CONS, N_SCEN_ON = build_model()
+N_FIRST_OFF = len(FIRST_CONS)
 M.f_obj = pyo.Objective(expr=SM.obj_expr[SS], sense=pyo.minimize)
 SOLVER = pyo.SolverFactory("baron", executable=BARON_EXE) if BARON_EXE and os.path.exists(BARON_EXE) else pyo.SolverFactory("baron")
 SOLVE_OPTIONS = dict(BARON_OPTIONS)
@@ -143,6 +119,99 @@ BOUNDS = {n: M.y[n].bounds for n in names}                    # bounds of the 4 
 
 def out_of_bound(p):
     return [n for d, n in enumerate(names) if not ((BOUNDS[n][0] is None or p[d] >= BOUNDS[n][0]) and (BOUNDS[n][1] is None or p[d] <= BOUNDS[n][1]))]
+
+
+# ---------------------------------------------------------------- the sample: flowsheet points from the 5 free variables
+Y16 = list(M.y.keys()); YI = {n: i for i, n in enumerate(Y16)}
+Y_LO = np.array([M.y[n].lb for n in Y16], dtype=float); Y_HI = np.array([M.y[n].ub for n in Y16], dtype=float)
+
+
+def first_stage_rows():
+    """the (linear) first-stage constraints as rows:  lo <= A y + k <= hi   (y in Y16 order)"""
+    from pyomo.repn import generate_standard_repn
+    A, K, LO, HI = [], [], [], []
+    for comp in FIRST_CONS:
+        for c in comp.values():
+            r = generate_standard_repn(c.body); assert r.is_linear(), c.name
+            a = np.zeros(len(Y16))
+            for v, co in zip(r.linear_vars, r.linear_coefs): a[YI[v.index()]] += co
+            A.append(a); K.append(float(pyo.value(r.constant)))
+            LO.append(-np.inf if c.lower is None else float(pyo.value(c.lower))); HI.append(np.inf if c.upper is None else float(pyo.value(c.upper)))
+    return np.array(A), np.array(K), np.array(LO), np.array(HI)
+
+
+FS_A, FS_K, FS_LO, FS_HI = first_stage_rows()
+
+
+def rows_on(vars_):
+    """rows whose nonzero coefficients are exactly on the given variables"""
+    idx = sorted(YI[v] for v in vars_)
+    return [r for r in range(len(FS_A)) if sorted(np.flatnonzero(FS_A[r])) == idx]
+
+
+def solve_single(r, i):
+    """single-variable equality row r: value of variable i"""
+    assert FS_LO[r] == FS_HI[r]; return (FS_LO[r] - FS_K[r]) / FS_A[r, i]
+
+
+iN2, iW2, iN7, iW7 = YI["molNStream2"], YI["molWStream2"], YI["molNStream7"], YI["molWStream7"]
+N7_FIX = solve_single(rows_on(["molNStream7"])[0], iN7)                                   # conTonsN
+r_n, r_w = rows_on(["molNStream2", "molNStream7"]), rows_on(["molWStream2", "molWStream7"])
+N_FEED = FS_LO[r_n[0]] - FS_K[r_n[0]]; W_FEED = FS_LO[r_w[0]] - FS_K[r_w[0]]               # overall balances: N2 + N7 = feed
+assert np.allclose(FS_A[r_n[0], [iN2, iN7]], 1) and np.allclose(FS_A[r_w[0], [iW2, iW7]], 1)
+W7_LO, W7_HI = Y_LO[iW7], Y_HI[iW7]
+for r in rows_on(["molNStream7", "molWStream7"]):                                         # purity and cap on stream 7, with N7 fixed
+    a_n, a_w = FS_A[r, iN7], FS_A[r, iW7]
+    lo, hi = (FS_LO[r] - FS_K[r] - a_n * N7_FIX) / a_w, (FS_HI[r] - FS_K[r] - a_n * N7_FIX) / a_w
+    if a_w < 0: lo, hi = hi, lo
+    W7_LO, W7_HI = max(W7_LO, lo), min(W7_HI, hi)
+RECYCLE = ["molNStream6", "molWStream6", "molNStream8", "molWStream8"]
+RECYCLE_BOUNDS = {n: (float(M.y[n].lb), float(M.y[n].ub)) for n in RECYCLE}
+
+
+def flowsheet(W7, N6, W6, N8, W8):
+    """(n, 16) stream flows in Y16 order from the 5 free variables"""
+    Y = np.empty((len(W7), len(Y16))); N7 = np.full_like(W7, N7_FIX)
+    cols = {"molNStream1": N_FEED + N6, "molWStream1": W_FEED + W6, "molNStream2": N_FEED - N7, "molWStream2": W_FEED - W7,
+            "molNStream3": N7 + N6, "molWStream3": W7 + W6, "molNStream4": N7 + N6 + N8, "molWStream4": W7 + W6 + W8,
+            "molNStream5": N7 + N8, "molWStream5": W7 + W8, "molNStream6": N6, "molWStream6": W6,
+            "molNStream7": N7, "molWStream7": W7, "molNStream8": N8, "molWStream8": W8}
+    for n, v in cols.items(): Y[:, YI[n]] = v
+    return Y
+
+
+def make_sample():
+    """draw in batches until N_SAMPLES points are kept (all y inside bounds, all first-stage constraints within FS_TOL)"""
+    rng = np.random.default_rng(SEED); keep, n_draws = [], 0
+    while sum(len(k) for k in keep) < N_SAMPLES:
+        W7 = rng.uniform(W7_LO, W7_HI, N_SAMPLES)
+        N6, W6, N8, W8 = (log_uniform(rng, RECYCLE_BOUNDS[n], N_SAMPLES) for n in RECYCLE)
+        n_draws += N_SAMPLES
+        Y = flowsheet(W7, N6, W6, N8, W8)
+        g = Y @ FS_A.T + FS_K
+        ok = np.all((Y >= Y_LO) & (Y <= Y_HI), axis=1) & np.all((g >= FS_LO - FS_TOL) & (g <= FS_HI + FS_TOL), axis=1)
+        keep.append(np.stack([W7, N6, W6, N8, W8], axis=1)[ok])
+    return np.concatenate(keep)[:N_SAMPLES], n_draws
+
+
+DOF, N_DRAWS = make_sample()                                    # (N_SAMPLES, 5): W7, N6, W6, N8, W8
+DOF_NAMES = ["molWStream7"] + RECYCLE
+Y_ALL = flowsheet(*DOF.T)
+P_ALL = Y_ALL[:, [YI[n] for n in names]]                        # this scenario's 4 fixed outlets, in `names` order
+_c = 2 if CONC_SECOND[SS] else 0                                # column of the concentrate N in P_ALL
+NC, WC, ND, WD = P_ALL[:, _c], P_ALL[:, _c + 1], P_ALL[:, 2 - _c], P_ALL[:, 3 - _c]
+NIN_N, NIN_W = NC + ND, WC + WD
+R_N, R_W = NC / NIN_N, WC / NIN_W
+N_TOTAL = N_SAMPLES if MAX_POINTS is None else min(MAX_POINTS, N_SAMPLES)
+N_CHUNKS = (N_TOTAL + CHUNK - 1) // CHUNK
+FLOW_IN = NIN_W / C_H2O * 1000 * 86400                      # L/d
+CONC_IN = NIN_N / (NIN_W / C_H2O) * MOLW_N                   # mg/L
+CF_S, REC_S = R_N / R_W, R_N                                 # cf = rN / rH2O, rec = rN
+
+
+def to_outlets(a, b):
+    """points a..b-1 -> (b-a, 4) outlet mol flows"""
+    return P_ALL[a:b]
 
 
 CONS = list(M.component_data_objects(pyo.Constraint, active=True))
@@ -209,7 +278,7 @@ def do_chunk(c):
         # feasible (classifier label): optimal -> True, timeout / infeasible / out_of_bound -> False, inconsistent / error -> None
         feas = True if st == "optimal" else False if st in ("timeout", "infeasible", "out_of_bound") else None
         rec = dict(scenario=SS, vars=names, box=[i], status=st, feasible=feas, label=(float("inf") if feas is False else out["label"]),
-                   y={n: float(v) for n, v in zip(names, P[k])}, seconds=round(time.time() - t0, 3),
+                   y={n: float(v) for n, v in zip(names, P[k])}, dof={n: float(v) for n, v in zip(DOF_NAMES, DOF[i])}, seconds=round(time.time() - t0, 3),
                    q=dict(flow=float(FLOW_IN[i]), conc=float(CONC_IN[i]), cf=float(CF_S[i]), rec=float(REC_S[i])),
                    inlet=dict(nInN=float(NIN_N[i]), nInH2O=float(NIN_W[i]), rN=float(R_N[i]), rH2O=float(R_W[i])))
         if oob: rec["out_of_bound_vars"] = oob
@@ -222,7 +291,7 @@ def do_chunk(c):
 
 
 def _sig():
-    return dict(n_samples=N_SAMPLES, seed=SEED, n_total=N_TOTAL, chunk_size=CHUNK, max_time=SAMPLE_TIME, feas_tol=FEAS_TOL, timeout_feasible=False, bounds={n: list(BOUNDS[n]) for n in names})
+    return dict(n_samples=N_SAMPLES, seed=SEED, sampling="flowsheet: W7 uniform, recycles N6 W6 N8 W8 log-uniform in variable bounds", w7=[W7_LO, W7_HI], recycle_bounds={k: list(v) for k, v in RECYCLE_BOUNDS.items()}, n_total=N_TOTAL, chunk_size=CHUNK, max_time=SAMPLE_TIME, feas_tol=FEAS_TOL, timeout_feasible=False, bounds={n: list(BOUNDS[n]) for n in names})
 
 
 def read_done():
@@ -241,7 +310,7 @@ def main():
     tot = {}
     for cnt in done.values():
         for k, v in cnt.items(): tot[k] = tot.get(k, 0) + v
-    print(f"[points-ED] scenario {SS}: {N_TOTAL} samplingED points (seed {SEED}), {N_CHUNKS} chunks of {CHUNK}, {len(done)} done, {N_PROC} processes, BARON MaxTime {SAMPLE_TIME}s, AbsConFeasTol {FEAS_TOL:g}; "
+    print(f"[points-ED] scenario {SS}: {N_TOTAL} flowsheet points (seed {SEED}, kept from {N_DRAWS} draws; N7 = {N7_FIX:.6g}, W7 in [{W7_LO:.6g}, {W7_HI:.6g}], recycles log-uniform in {RECYCLE_BOUNDS}), {N_CHUNKS} chunks of {CHUNK}, {len(done)} done, {N_PROC} processes, BARON MaxTime {SAMPLE_TIME}s, AbsConFeasTol {FEAS_TOL:g}; "
           f"{N_FIRST_OFF} first-stage constraints OFF, {N_SCEN_ON} scenario-{SS} constraints ON; fixed-variable bounds {BOUNDS}", flush=True)
     t_all = t_log = time.time(); k = 0; n_skip = {}
     fd, fp = open(DATA_FILE, "a"), open(PROG_FILE, "a")

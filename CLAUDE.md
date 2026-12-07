@@ -7,11 +7,12 @@ State as of 2026-12-04, written from the code and the 2026-12-03 snapshot README
 Scenario `s` = 1, 2, 3.
 
 ### 1. Data: `sample_points_ED.py <s>` (cluster: `sample_points_ED.sbatch`)
-- BARON, 30 s per point, feasibility tolerance 1e-6. 100000 points, seed 42 (do not change either).
-- Inlet water 15000-250000 L/d and inlet conc 1366-15000 mg/L (log-uniform), rec 0.03-0.95 (uniform), cf 1.05-30 (log-uniform).
-- Outlets are fixed from the inlet; min f_s over scenario-s unit constraints only (first-stage constraints off). Timeouts are labelled infeasible.
-- Output: `EDUnits_nocp_<s>_pts_ED_tol1e-6.jsonl` (about 62 MB each).
+- BARON, 30 s per point, feasibility tolerance 1e-6, seed 42; 100000 kept points, the SAME flowsheet points for all three scenarios (record k = same point).
+- Since 2026-12-07: flowsheet sampling on the 5 free variables left by the first-stage constraints and the unit balances: N7 fixed by the 500 t target, N2 = N_feed - N7, W2 = W_feed - W7, stream 3 = 7 + 6, stream 5 = 7 + 8. W7 uniform on the interval the stream-7 purity/cap constraints allow (3.017-4.065); recycles N6, W6, N8, W8 log-uniform in their original variable bounds. A draw is kept only if all 16 y are inside their bounds and every first-stage constraint holds (about 17% kept). The user's global optimum is reachable exactly.
+- Each scenario fixes its unit's 4 outlets from the point; min f_s over scenario-s unit constraints only (first-stage constraints off). Timeouts are labelled infeasible.
+- Output: `EDUnit_S<s>.jsonl` (and `.progress`); copy to `data/OMLT/`. The old design (15000-250000 L/d, 1366-15000 mg/L, rec 0.03-0.95, cf 1.05-30) is in `data/OMLT/EDUnits_nocp_<s>_pts_ED_tol1e-6.jsonl`; it misses the global optimum for units 2 and 3.
 - `OUT_DIR`, `BARON_EXE`, `BARON_LIC` in the script are cluster paths; edit them on another machine.
+- Feasibility-classifier pipeline on this data: `train_feas_classifier.py <s>` (base anaconda), `certify_feas_classifier.py <s> <time_s>` (max g_s over first-stage + scenario-s constraints, no sampling range) and `solve_s1_with_nn23.py [A|C] <time_s>` (pyomo env, Gurobi).
 
 ### 2. Train (Python with torch; base anaconda on the original Mac)
 
