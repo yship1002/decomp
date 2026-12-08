@@ -137,6 +137,11 @@ class BranchBoundNode:
         """Return the total time used in the node"""
         return self._time['lbd'] + self._time['ubd'] + self._time['bt']
 
+    def _copy_weights(self):
+        """Copy of the pseudo-cost history whose lists are not shared with this node."""
+        return {y_idx: {"left": list(w["left"]), "right": list(w["right"])}
+                for y_idx, w in self.weights.items()}
+
     def partition(self, idx_p: YIndex):
         """Generate two child nodes via partitioning the bound in the idx_p
         dimension.
@@ -160,11 +165,12 @@ class BranchBoundNode:
         # bound_2[idx_p] = [mid-1e-4, yu+1e-4]
 
         self.left = BranchBoundNode(bound_1)
-        self.left.weights = self.weights.copy()
+        # each child gets its own copy of the parent's pseudo-cost history
+        self.left.weights = self._copy_weights()
         self.left.lbd_scenario = self.lbd_scenario.copy()
         self.left.parent=self
         self.right = BranchBoundNode(bound_2)
-        self.right.weights = self.weights.copy()
+        self.right.weights = self._copy_weights()
         self.right.lbd_scenario = self.lbd_scenario.copy()
         self.right.parent=self
         # pass the cuts

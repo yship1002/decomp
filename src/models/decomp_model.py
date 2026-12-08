@@ -355,7 +355,7 @@ class DecompAlgo(ABC):
             node = self._select_node()
 
             # step 3
-            node_1, node_2,branch_idx = self._branch(node)
+            node_1, node_2,branch_idx = self._branch(node, **kwargs)
 
             # step 4
             # kwargs["tol"]=tol_list[min(counter,99)]
@@ -365,10 +365,16 @@ class DecompAlgo(ABC):
             if node.lbd>node_2_lbd:
                 node_2.lbd=node.lbd
             
-            # update weights
-            # very weird pass by address issue need to debug later on this but this one currently works
+            # update weights: the observation goes into the history of both
+            # children, scaled by the width of the parent that was split; a child
+            # LBD below the parent's is no gain (0), as in strong branching
             if kwargs.get('pseudo', False):
-                self.bb_heuristic.update_weight( node_1_lbd - node.lbd, node_2_lbd - node.lbd, branch_idx, node_1) # type: ignore
+                parent_width = node.bound[branch_idx][1] - node.bound[branch_idx][0]
+                left_gain = max(0.0, node_1_lbd - node.lbd)
+                right_gain = max(0.0, node_2_lbd - node.lbd)
+                for child in (node_1, node_2):
+                    self.bb_heuristic.update_weight(left_gain, right_gain, # type: ignore
+                                                    branch_idx, child, width=parent_width)
 
 
             # optimality gap
@@ -459,8 +465,9 @@ class DecompAlgo(ABC):
             self.total_cpu_time += self.bt_alg.cpu_time # type: ignore
             logger_sbb.info("Done.")
 
-        # without strong branching: bound tightening first, then root bounds
-        if use_bt and not use_sb:
+        # bound tightening first, so that the root bounds and strong branching
+        # both work on the tightened box (the same order with and without OBBT)
+        if use_bt:
             _root_bound_tightening()
 
         # calculate initial bounds
@@ -469,16 +476,11 @@ class DecompAlgo(ABC):
         self.calc_lbd(root,**kwargs)
 
         if use_sb:
-            # strong branching on the original root box
+            # strong branching on the (tightened) root box; its time is printed
+            # and stored in self.res.sb_time, not added to total_cpu_time
             root=self.bb_heuristic.strong_branching(root,given_ubd)
-            if use_bt:
-                # then bound tightening, and the root bounds on the tightened box
-                _root_bound_tightening()
-                # record_sol adds up the scenario bounds, so reset the node first
-                root.lbd = 0
-                root.ubd = 0
-                self.calc_ubd(root, **kwargs)
-                self.calc_lbd(root, **kwargs)
+            self.res.sb_time = {'wall': self.bb_heuristic.sb_wall_time,
+                                'solver': self.bb_heuristic.sb_solver_time}
         self.res.add_ubd(min(root.ubd, given_ubd))
         self.res.add_lbd(root.lbd)
         self.res.get_gap()
@@ -530,7 +532,11 @@ class DecompAlgo(ABC):
         branching_idx = max(width, key=width.get) # type: ignore
 
         if kwargs.get('pseudo', False):
-            branching_idx = self.bb_heuristic.get_branching_idx(node)
+            # None when no variable has a positive pseudo-cost score; then keep
+            # the largest-relative-width choice above
+            pseudo_idx = self.bb_heuristic.get_branching_idx(node)
+            if pseudo_idx is not None:
+                branching_idx = pseudo_idx
 
         # partition on the calculated dimension
         node.partition(branching_idx)
@@ -722,6 +728,10 @@ class SBBResult:
 
         # result
         self._sol = {}
+
+        # strong branching time at the root (reporting only):
+        # {'wall': s, 'solver': s}, empty without strong branching
+        self.sb_time = {}
 
     def add_lbd(self, lbd: float):
         self.lbds.append(lbd)

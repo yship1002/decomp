@@ -11,7 +11,8 @@ variants differ only in the root OBBT. Scenario OBBT always uses BARON, also for
 the models whose branch and bound uses Gurobi.
 
 Output: the log goes to stdout, the solved algorithm object to
-<model>_<variant>.pkl in $OBBT_OUT (default results_obbt/).
+<model>_with.pkl (obbt) or <model>_without.pkl (noobbt) in $OBBT_OUT
+(default results_obbt/).
 
 Set the environment variable MAX_TIME (seconds) to shorten a run for testing.
 """
@@ -52,6 +53,14 @@ def crude():
     for i in (2, 3, 4, 8, 10):
         binary_y_val[f'pickCrude[{i}]'] = 1
     m.fix_binary_y(binary_y_val)
+
+    # a crude that is not picked has crudeQuantity = 0 (crudeQuantity <=
+    # pickCrude * upper bound): fix it, so that OBBT and branching skip it
+    y_bound = {k: list(v) for k, v in m.y_bound.items()}
+    for i in range(1, 11):
+        if binary_y_val[f'pickCrude[{i}]'] == 0:
+            y_bound[f'crudeQuantity[{i}]'] = [0, 0]
+    m.update_y_bound(y_bound)
 
     return m, 'baron', dict(max_iter=1e5, max_time=MAX_TIME, tol=1e-3,
                             ubd_local_solve=1, ubd_midpt_fix=0,
@@ -99,6 +108,8 @@ def tanksize():
 
 MODELS = {f.__name__: f for f in (crude, ex844, pooling, process, tanksize)}
 VARIANTS = ('obbt', 'noobbt')
+# file name label of each variant
+LABELS = {'obbt': 'with', 'noobbt': 'without'}
 
 
 def main():
@@ -123,7 +134,7 @@ def main():
     signal.signal(signal.SIGTERM, _on_signal)
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    out = OUT_DIR / f'{name}_{variant}.pkl'
+    out = OUT_DIR / f'{name}_{LABELS[variant]}.pkl'
     try:
         alg.solve(**solve_args)
     except OutOfTime as e:
