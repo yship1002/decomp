@@ -3,54 +3,45 @@ from ...main import StoModelBuilder
 from pyomo.environ import ConcreteModel, Var, Constraint, Set, Objective, Param, Reals
 
 
-def const_model():
+def const_model(n_scen=5):
+    """Ex 7.2.2 two-stage instance; scenario data matches the C++
+    CrappySolver Ex722Model (diverse scenarios, UBD -92551.4 with 5
+    scenarios, -37283.5 with 20). n_scen keeps the first n_scen of 20."""
+    if not 1 <= n_scen <= 20:
+        raise ValueError("ex7_2_2 defines 20 scenarios; n_scen must be in 1..20")
+
     pm = ConcreteModel()
 
-    n_scen = 5
     pm.S = Set(initialize=list(range(n_scen)))
 
     probability = 1 / n_scen
     pm.prob = Param(pm.S, initialize={s: probability for s in range(n_scen)})
 
     # ------------------------------------------------------------------
-    # Scenario data: explicit lists, one value per scenario, for each
-    # underlying uncertain quantity. Every scenario-dependent
-    # coefficient below is derived from these, so each scenario is a
-    # genuinely different instance of the physics/economics, not just
-    # one moving bound. Replace these lists with your own data
-    # (e.g. historical feed measurements) whenever you have it.
+    # Scenario data, same as Ex722.cpp. e1-e4 only share a common
+    # first-stage manifold if a3/a1 and a4/a2 are the same in every
+    # scenario, so k1 scales the pair (a1, a3) and k2 the pair (a2, a4).
+    # budget is the e5 bound, recourse the second-stage price.
+    # Scenarios 0-4 are the "new diverse" five; 5-19 are the extra ones.
     # ------------------------------------------------------------------
+    k1 = [3.5, 0.4, 0.8, 1.0, 0.8,
+          5.0, 0.15, 2.0, 0.2, 4.0, 0.3, 1.5, 2.5, 0.15, 2.5, 0.6, 3.0, 1.2, 0.25, 4.5]
+    k2 = [0.4, 5.0, 0.4, 15.0, 2.5,
+          0.15, 20.0, 8.0, 0.2, 20.0, 1.0, 0.15, 0.3, 3.0, 0.6, 12.0, 0.5, 0.3, 18.0, 1.5]
+    budget = [12.5, 5.5, 15.5, 9.0, 7.5,
+              18.0, 4.8, 20.0, 6.0, 12.0, 17.0, 5.0, 8.0, 19.0, 4.5, 14.0, 6.5, 11.0, 10.0, 16.0]
+    recourse = [45000.0, 40000.0, 25.0, 100.0, 60000.0,
+                80000.0, 10.0, 70000.0, 5.0, 90000.0, 30000.0, 8.0, 50.0, 85000.0,
+                15.0, 75000.0, 12.0, 95000.0, 3.0, 40000.0]
 
-    # "Feed"-type driver -> feeds e5's bound directly, and (via
-    # temp_factor below) the bilinear coefficients in e1-e4, since
-    # physically they'd respond to the same disturbance.
-    feed_level = [10, 20, 30, 40, 15]
+    pm.perturb = Param(pm.S, initialize={s: budget[s] for s in range(n_scen)})
 
-    # thermal-type driver, independent of feed_level, scales the
-    # bilinear coupling coefficients in e1-e4
-    temp_factor = [0.85, 0.90, 0.95, 1.00, 1.05]
+    pm.a1 = Param(pm.S, initialize={s: 0.09755988 * k1[s] for s in range(n_scen)})
+    pm.a2 = Param(pm.S, initialize={s: 0.0965842812 * k2[s] for s in range(n_scen)})
+    pm.a3 = Param(pm.S, initialize={s: 0.0391908 * k1[s] for s in range(n_scen)})
+    pm.a4 = Param(pm.S, initialize={s: 0.03527172 * k2[s] for s in range(n_scen)})
 
-    # economic driver for the second-stage recourse cost
-    price_shock = [1.00, 1.05, 0.95, 1.10, 0.90]
-
-    perturb_vals = {s: float(feed_level[s]) for s in range(n_scen)}
-    pm.perturb = Param(pm.S, initialize=perturb_vals)
-
-    # Nominal coefficients, each perturbed by a scenario-specific factor
-    # (temperature-like driver, correlated but not identical per coefficient)
-    a1_vals = {s: 0.09755988 * temp_factor[s] for s in range(n_scen)}
-    a2_vals = {s: 0.0965842812 * temp_factor[s] ** 0.5 for s in range(n_scen)}
-    a3_vals = {s: 0.0391908 * temp_factor[s] for s in range(n_scen)}
-    a4_vals = {s: 0.03527172 * temp_factor[s] ** 0.5 for s in range(n_scen)}
-
-    pm.a1 = Param(pm.S, initialize=a1_vals)
-    pm.a2 = Param(pm.S, initialize=a2_vals)
-    pm.a3 = Param(pm.S, initialize=a3_vals)
-    pm.a4 = Param(pm.S, initialize=a4_vals)
-
-    # scenario-dependent recourse cost so x4, x5 actually trade off
-    # against something in the objective, not just satisfy equalities
-    recourse_cost_vals = {s: 1000 * price_shock[s] for s in range(n_scen)}
+    recourse_cost_vals = {s: recourse[s] for s in range(n_scen)}
     pm.recourse_cost = Param(pm.S, initialize=recourse_cost_vals)
 
     # first-stage variables
