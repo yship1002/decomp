@@ -4,7 +4,9 @@ Compare CZ with and without scenario-wise OBBT at the root node.
 Usage (from the project folder):
     python run_obbt_compare.py <model> <obbt|noobbt>
 
-    model: crude, ex844, pooling, process, tanksize
+    model: crude, ex844, pooling, process, tanksize (original Python instances),
+           ex722_5s, ex722_20s, ex844_20s, process_20s, process_40s
+           (instances matching the C++ problem library in fuzzy-tribble)
 
 The settings of every model are copied from its script in results/CZ, so the two
 variants differ only in the root OBBT. Scenario OBBT always uses BARON, also for
@@ -106,7 +108,56 @@ def tanksize():
                             ubd_provided=0.9030394623070541)
 
 
-MODELS = {f.__name__: f for f in (crude, ex844, pooling, process, tanksize)}
+def _ex722(n_scen, ubd):
+    # data as in the C++ Ex722Model; same settings as ex844 (continuous,
+    # known UBD provided, no extra UBD solves). ubd: value from the C++
+    # test.cpp comments (slightly below the BARON optimum of the Python model)
+    from NSPLIB.src.instances.ex7_2_2.ex7_2_2 import const_model
+    m = _cz_model(const_model(n_scen))
+    return m, 'baron', dict(max_iter=1e8, max_time=MAX_TIME, tol=1e-3,
+                            ubd_midpt_fix=0, ubd_local_solve=0,
+                            ubd_provided=ubd)
+
+
+def ex722_5s():
+    return _ex722(5, -92551.4)
+
+
+def ex722_20s():
+    return _ex722(20, -37283.5)
+
+
+def ex844_20s():
+    # C++ Ex844Model (z1, z2, z3 first stage), not the GAMS ex8_4_4 above;
+    # ubd: C++ test.cpp comment (BARON on the Python model: 748.4033)
+    from NSPLIB.src.instances.ex8_4_4.ex8_4_4_cpp import const_model
+    m = _cz_model(const_model(20))
+    return m, 'baron', dict(max_iter=1e8, max_time=MAX_TIME, tol=1e-3,
+                            ubd_midpt_fix=0, ubd_local_solve=0,
+                            ubd_provided=748.34)
+
+
+def _process_cpp(n_scen, ubd):
+    # C++ ProcessModel (per-scenario price, beta*x4^2), not process_SP above;
+    # same settings as process; ubd: C++ test.cpp comment
+    from NSPLIB.src.instances.process.process_cpp import const_model
+    m = _cz_model(const_model(n_scen))
+    return m, 'baron', dict(max_iter=1e8, max_time=MAX_TIME, tol=1e-3,
+                            ubd_midpt_fix=0, ubd_local_solve=0,
+                            ubd_provided=ubd)
+
+
+def process_20s():
+    return _process_cpp(20, -4422.39)
+
+
+def process_40s():
+    return _process_cpp(40, -7264.69)
+
+
+MODELS = {f.__name__: f for f in (crude, ex844, pooling, process, tanksize,
+                                  ex722_5s, ex722_20s, ex844_20s,
+                                  process_20s, process_40s)}
 VARIANTS = ('obbt', 'noobbt')
 # file name label of each variant
 LABELS = {'obbt': 'with', 'noobbt': 'without'}
