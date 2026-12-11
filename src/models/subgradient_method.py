@@ -5,7 +5,7 @@ from src.utility.solvers import Solver
 from pyomo.environ import value
 from src.utility.types import YBound, PyomoModel, ScenarioIndex, YIndex, Multiplier
 from typing import Dict, List, Optional
-from .stepsize_rules import StepsizeRule
+from .stepsize_rules import StepsizeRule, ColorTVPaperRule
 from .deflection_rules import DeflectionRule
 
 
@@ -133,7 +133,12 @@ class SubgradientMethod:
             alpha = self.deflection_rule.deflect()
             alpha=1
             direction = self._compute_direction(alpha)
-            stepsize = self.stepsize_rule.update_stepsize_factor(direction, self.subgradient_set[-1], self.lbds, self.best_lbd)
+            if isinstance(self.stepsize_rule, ColorTVPaperRule):
+                # paper rule also needs the previous direction d_{i-1}
+                stepsize = self.stepsize_rule.update_stepsize_factor(direction, self.subgradient_set[-1], self.lbds, self.best_lbd,
+                                                                     last_direction=self.direction_set[-2])
+            else:
+                stepsize = self.stepsize_rule.update_stepsize_factor(direction, self.subgradient_set[-1], self.lbds, self.best_lbd)
             # 2. check stopping criteria
             ...
 

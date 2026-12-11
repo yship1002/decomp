@@ -3,7 +3,8 @@ from src.models.bb_node import BranchBoundNode, BranchBoundNodeList
 from src.models.decomp_model import DecompAlgo
 from .cz_model import CaoZavalaModel
 from .subgradient_method import SubgradientMethod
-from .stepsize_rules import ColorTVRule
+from .admm_method import ADMMMethod
+from .stepsize_rules import ColorTVRule, ColorTVPaperRule
 from .deflection_rules import STSubgradRule
 from pyomo.environ import *
 from pyomo.core.expr.visitor import replace_expressions
@@ -126,6 +127,18 @@ class LagrangeanModel(CaoZavalaModel):
                     m.lagrangean_cuts.add(
                         m.eta[s] >= obj_set[s] - sum(m.y[idx] * mu_set[s][idx] for idx in self.y_set))
 
+    def add_vu_cuts(self, vu_cuts):
+        """
+        Add the notes' ADMM underestimator cuts (concave quadratic in y):
+            eta_s >= Lb - lam_s^T (y - ybar) - rho/2 ||y - ybar||^2
+        vu_cuts: list of (scenario, Lb, lam_s dict, ybar dict, rho).
+        """
+        m = self.aux_models['benders']
+        for s, lb, lam, ybar, rho in vu_cuts:
+            m.lagrangean_cuts.add(
+                m.eta[s] >= lb - sum(lam[i] * (m.y[i] - ybar[i]) for i in self.y_set)
+                - rho / 2 * sum((m.y[i] - ybar[i]) ** 2 for i in self.y_set))
+
     def clear_cuts(self):
         """
         delete all the lagrangean cuts in the Benders master problem.
@@ -205,15 +218,28 @@ class LagrangeanAlgo(DecompAlgo):
 
         self.lag_iter = kwargs.get('lag_iter', 200)
 
-    def _init_sm(self, ls=None):
+    def _init_sm(self, ls=None, **kwargs):
         """
         Initialize the subgradient method object.
+
+        kwargs:
+            stepsize_rule: 'colortv' (default, the original repo rule: beta used
+                directly as the step) or 'colortv_paper' (Frangioni et al. 2017:
+                nu = beta (f_lev - L)/||d||^2, level f_lev = ubd_provided).
+            colortv_beta0, colortv_cg, colortv_cy, colortv_cr: paper-rule parameters.
         """
 
         if ls is None:
             ls = self.model.aux_models['lag']
 
-        stepsize_rule = ColorTVRule()
+        if kwargs.get('stepsize_rule', 'colortv') == 'colortv_paper':
+            stepsize_rule = ColorTVPaperRule(kwargs.get('ubd_provided'),
+                                             beta_0=kwargs.get('colortv_beta0', 1.5),
+                                             c_g=kwargs.get('colortv_cg', 1),
+                                             c_y=kwargs.get('colortv_cy', 50),
+                                             c_r=kwargs.get('colortv_cr', 50))
+        else:
+            stepsize_rule = ColorTVRule()
         deflection_rule = STSubgradRule()
         self.sm = SubgradientMethod(ls, self.model.y_set, stepsize_rule, deflection_rule, solver=self.solver)
 
@@ -245,71 +271,35 @@ class LagrangeanAlgo(DecompAlgo):
         self.model.update_y_bound_aux(node.bound)
 
 
-        if kwargs.get("aug_lag", False):
+        if kwargs.get('multiplier_source', 'subgradient') == 'admm':
+            # ADMM generates the multipliers; every visited multiplier is then
+            # evaluated in the plain Lagrangean subproblems and gives one cut
+            # per scenario (see src/models/admm_method.py)
+            self.sm = ADMMMethod(self.model.aux_models['lag'], self.model.y_set,
+                                 self.solver, rho=kwargs.get('admm_rho', 10.0))
+            self.sm.run(kwargs.get('admm_iter', 5), node.bound, **kwargs)
 
-            # prepare for augmented lagrangean iteration by updating consensus_y and mu and penalty parameter P
-            for s in self.model.scenarios:
-                # need to update consensus_y based on new bound
-                for i in list(node.bound.keys()):
-                    lb, ub = node.bound[i]
-                    mid = (lb + ub) / 2
-                    self.model.aux_models['lag'][s].consensus_y[i]=mid # set consensus_y to the midpoint of the bound
-                    # initialize mu to zero
-                    self.model.aux_models["lag"][s].mu[i]=0.0
-                    self.model.aux_models["lag"][s].P=kwargs.get("aug_lag_p", 1) # set penalty parameter arbitrarly
+        elif kwargs.get('multiplier_source') == 'admm_vu':
+            # the notes' method: every penalized ADMM solve gives the concave quadratic
+            # underestimator V^u as a cut; no plain Lagrangean solves
+            self.sm = ADMMMethod(self.model.aux_models['lag'], self.model.y_set,
+                                 self.solver, rho=kwargs.get('admm_rho', 10.0))
+            ok = self.sm.run(kwargs.get('admm_iter', 5), node.bound, cut_type='vu', **kwargs)
+            if not ok:
+                return float('inf')
+            self.total_cpu_time += self.sm.total_cpu_time
+            node.add_time('lbd', self.sm.total_cpu_time)
+            node.add_time('lag', self.sm.total_cpu_time)
+            self.model.clear_cuts()
+            self.model.add_vu_cuts(self.sm.vu_cuts)
+            lbd = self._solve_benders(node, **kwargs)
+            logger_lbd.info(f"\tDone.")
+            return lbd
 
-
-            # perform augmented lagrangean iteration
-            for _ in range(kwargs.get('aug_lag_iter', 2)):
-                standby_multiplier={}
-                y_scenario={s:{i:0 for i in self.model.y_set} for s in self.model.scenarios}
-                for s in self.model.scenarios:
-                    m= self.model.aux_models['lag'][s]
-                    try:
-                        results = self.solver.solve(m, tee=kwargs.get('tee', False), **kwargs)
-                        try: # add time differently based on solver type
-                            node.add_time("lbd",results["Problem"][0]["Cpu time"]) #baron
-                            self.total_cpu_time += results["Problem"][0]["Cpu time"]
-                        except:
-                            node.add_time('lbd', results["Timing info"]["gurobi_time"]) # gurobi
-                            self.total_cpu_time += results["Timing info"]["gurobi_time"]
-                        y_scenario[s]={i:value(m.y[i]) for i in self.model.y_set}
-                    except NoFeasibleSolutionError: # if augmented lagrangean is infeasible then return inf for lbd
-                        return float('inf')
-
-                # compute average of y across scenarios
-                avg_y = {}
-                for i in self.model.y_set:
-                    avg_y[i] = sum(y_scenario[s][i] for s in self.model.scenarios) / len(self.model.scenarios)
-
-                # update consensus_y in each lag subproblem
-                # update mu in each scenario by adding (y - consensus_y)
-                for s in self.model.scenarios:
-                    m = self.model.aux_models['lag'][s]
-                    for i in self.model.y_set:
-                        m.consensus_y[i]=avg_y[i]
-                        # compute difference robustly
-                        diff = (value(m.y[i]) - value(m.consensus_y[i]))*value(self.model.aux_models['lag'][s].P)
-                        m.mu[i] += diff
-                print(f"augmented lagrangean iteration {_}")
-                standby_multiplier= {s:{i:value(self.model.aux_models['lag'][s].mu[i]) for i in self.model.y_set} for s in self.model.scenarios}
-            # end of augmented lagrangean iteration
-
-            
-            # cleanup for augmented lagrangean iteration by updating consensus_y and mu and penalty parameter P
-            for s in self.model.scenarios:
-                for i in list(node.bound.keys()):
-                    self.model.aux_models['lag'][s].consensus_y[i]=0 # set consensus_y to 0
-                    # initialize mu to zero
-                    self.model.aux_models["lag"][s].P=0.0 # set penalty parameter back to 0 to start regualar lagrangean iteration
-            # run the subgradient method
-            self._init_sm()  ## i add this line to get rid of stepsize left behind from previous iteration
-            self.sm.run(self.lag_iter, second_time=True, warm_start=standby_multiplier, **kwargs)
-
-        else: # regular lagrangean iteration
+        else: # regular lagrangean iteration (subgradient method)
 
             # run the subgradient method
-            self._init_sm()  ## i add this line to get rid of stepsize left behind from previous iteration
+            self._init_sm(**kwargs)  ## i add this line to get rid of stepsize left behind from previous iteration
             if kwargs.get('inherit_multiplier', True):
                 if node.parent is not None:
                     # warm start multipliers from parent node
