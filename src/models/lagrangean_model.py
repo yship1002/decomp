@@ -75,8 +75,8 @@ class LagrangeanModel(CaoZavalaModel):
             #     m.obj = Objective(expr=obj,sense=minimize)
             # else:
             #     m.obj = Objective(expr=temp_obj + sum(m.mu[i] * m.y[i] for i in self.y_set),sense=minimize)
-            m.P=Param(initialize=0.0, mutable=True)
-            m.obj = Objective(expr=temp_obj_expr + sum(m.mu[i] * (m.y[i]-m.consensus_y[i]) for i in self.y_set)+m.P/2*sum((m.y[i]-m.consensus_y[i])**2 for i in self.y_set),sense=minimize)
+            m.P = Param(self.y_set, initialize={idx: 0.0 for idx in self.y_set}, mutable=True)   # penalty per y component
+            m.obj = Objective(expr=temp_obj_expr + sum(m.mu[i] * (m.y[i]-m.consensus_y[i]) for i in self.y_set)+sum(m.P[i]/2*(m.y[i]-m.consensus_y[i])**2 for i in self.y_set),sense=minimize)
     def _build_benders(self):
         """
         Build the Benders master problem for lower bounding.
@@ -130,14 +130,14 @@ class LagrangeanModel(CaoZavalaModel):
     def add_vu_cuts(self, vu_cuts):
         """
         Add the notes' ADMM underestimator cuts (concave quadratic in y):
-            eta_s >= Lb - lam_s^T (y - ybar) - rho/2 ||y - ybar||^2
-        vu_cuts: list of (scenario, Lb, lam_s dict, ybar dict, rho).
+            eta_s >= Lb - lam_s^T (y - ybar) - sum_i rho_i/2 (y_i - ybar_i)^2
+        vu_cuts: list of (scenario, Lb, lam_s dict, ybar dict, rho dict).
         """
         m = self.aux_models['benders']
         for s, lb, lam, ybar, rho in vu_cuts:
             m.lagrangean_cuts.add(
                 m.eta[s] >= lb - sum(lam[i] * (m.y[i] - ybar[i]) for i in self.y_set)
-                - rho / 2 * sum((m.y[i] - ybar[i]) ** 2 for i in self.y_set))
+                - sum(rho[i] / 2 * (m.y[i] - ybar[i]) ** 2 for i in self.y_set))
 
     def clear_cuts(self):
         """
@@ -276,14 +276,16 @@ class LagrangeanAlgo(DecompAlgo):
             # evaluated in the plain Lagrangean subproblems and gives one cut
             # per scenario (see src/models/admm_method.py)
             self.sm = ADMMMethod(self.model.aux_models['lag'], self.model.y_set,
-                                 self.solver, rho=kwargs.get('admm_rho', 10.0))
+                                 self.solver, rho=kwargs.get('admm_rho', 10.0),
+                                 rho0=kwargs.get('admm_rho0'))
             self.sm.run(kwargs.get('admm_iter', 5), node.bound, **kwargs)
 
         elif kwargs.get('multiplier_source') == 'admm_vu':
             # the notes' method: every penalized ADMM solve gives the concave quadratic
             # underestimator V^u as a cut; no plain Lagrangean solves
             self.sm = ADMMMethod(self.model.aux_models['lag'], self.model.y_set,
-                                 self.solver, rho=kwargs.get('admm_rho', 10.0))
+                                 self.solver, rho=kwargs.get('admm_rho', 10.0),
+                                 rho0=kwargs.get('admm_rho0'))
             ok = self.sm.run(kwargs.get('admm_iter', 5), node.bound, cut_type='vu', **kwargs)
             if not ok:
                 return float('inf')

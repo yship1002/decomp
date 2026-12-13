@@ -369,6 +369,9 @@ class _StoModelPyomoBuilder(_StoModelBuilder):
         """
 
         sp = self._product
+        # the new expressions still use pm's Params, which only hold a weak
+        # reference to pm, so keep it alive with the stochastic model
+        sp.source_model = pm
 
         # 1. categorize variables
         old_var1 = []
