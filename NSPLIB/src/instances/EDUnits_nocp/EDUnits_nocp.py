@@ -41,15 +41,66 @@
 from ...main import StoModelBuilder
 import pyomo.environ as pyo
 import numpy as np
+from pyomo.repn import generate_standard_repn
+
+def _tighten_bounds(pm, var_names, con_names, margin=1e-7):
+    """Min and max every first-stage variable over the (linear) first-stage constraints."""
+    import gurobipy as gp                 # only here: the default model does not need Gurobi
+    y = [getattr(pm, n) for n in var_names]
+    col = {id(v): k for k, v in enumerate(y)}
+    A_ub, b_ub, A_eq, b_eq = [], [], [], []
+    for name in con_names:
+        con = getattr(pm, name)
+        repn = generate_standard_repn(con.body, compute_values=True)
+        assert repn.is_linear(), name
+        row = np.zeros(len(y))
+        for c, v in zip(repn.linear_coefs, repn.linear_vars):
+            row[col[id(v)]] += c
+        scale = np.abs(row).max()
+        lo = None if con.lower is None else (pyo.value(con.lower) - repn.constant) / scale
+        up = None if con.upper is None else (pyo.value(con.upper) - repn.constant) / scale
+        row /= scale
+        if con.equality:
+            A_eq.append(row), b_eq.append(up)
+            continue
+        if up is not None:
+            A_ub.append(row), b_ub.append(up)
+        if lo is not None:
+            A_ub.append(-row), b_ub.append(-lo)
+
+    with gp.Env(params={'OutputFlag': 0}) as env, gp.Model(env=env) as lp:
+        x = [lp.addVar(lb=v.lb, ub=v.ub) for v in y]
+        for rows, rhs, sense in ((A_eq, b_eq, gp.GRB.EQUAL), (A_ub, b_ub, gp.GRB.LESS_EQUAL)):
+            for row, r in zip(rows, rhs):
+                lp.addLConstr(gp.quicksum(row[k] * x[k] for k in np.flatnonzero(row)), sense, r)
+        new = []
+        for k, v in enumerate(y):
+            ends = []
+            for sense in (gp.GRB.MINIMIZE, gp.GRB.MAXIMIZE):
+                lp.setObjective(x[k], sense)
+                lp.optimize()
+                assert lp.Status == gp.GRB.OPTIMAL, (var_names[k], lp.Status)
+                ends.append(lp.ObjVal)
+            pad = [margin * max(1.0, abs(e)) for e in ends]
+            new.append((max(v.lb, ends[0] - pad[0]), min(v.ub, ends[1] + pad[1])))
+    for v, (lo, up) in zip(y, new):
+        v.setlb(lo), v.setub(up)
+
 
 ###############################################################################
 # Build the Flowsheet Model
 ###############################################################################
 
-def const_model(returnPyomoModel: bool = False):
+def const_model(returnPyomoModel: bool = False, add_balances: bool = False,
+                tighten: bool = False):
     """
     Build the three-unit ED flowsheet with first-stage broken-stream
     interface variables and second-stage unit-local variables/equations.
+
+    add_balances: add each unit's N and water balance (implied by the unit
+        equations) to the first-stage constraints, so every scenario sees all three.
+    tighten: shrink the first-stage bounds by LPs over the first-stage constraints
+        (all linear).
     """
     
     pm = pyo.ConcreteModel()
@@ -212,13 +263,23 @@ def const_model(returnPyomoModel: bool = False):
     )
 
 
+    # Unit balances in the interface variables: inlet = dilute out + concentrate out.
+    balance_names = []
+    if add_balances:
+        for inlet, out_a, out_b in [(1, 2, 3), (4, 5, 6), (5, 7, 8)]:
+            for c in ('N', 'W'):
+                name = f'conBal{c}{inlet}'
+                v = {k: getattr(pm, f'mol{c}Stream{k}') for k in (inlet, out_a, out_b)}
+                setattr(pm, name, pyo.Constraint(expr=v[inlet] - v[out_a] - v[out_b] == 0))
+                balance_names.append(name)
+
     # =========================================================================
     # SECOND-STAGE VARIABLES: Unit-Local ED Model Variables for Each Unit
     # =========================================================================
     
     # Unit-local decision variables
     pm.current       = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(1,200), initialize={1:20, 2:0.1, 3:35})
-    pm.flowSplit            = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0, 1), initialize={1:0.85, 2:0.37, 3:0})
+    pm.flowSplit            = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0.1, 1), initialize={1:0.85, 2:0.37, 3:0.1})
     pm.memLength            = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0.01, 10), initialize={1:0.96, 2:0.01, 3:1.3})
     pm.memWidth             = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0.01, 10), initialize={1:0.2, 2:0.11, 3:0.1})
     pm.thicknessConcentrate = pyo.Var(pm.units, within=pyo.NonNegativeReals, bounds=(0.001, 0.01), initialize=0.001)
@@ -558,7 +619,10 @@ def const_model(returnPyomoModel: bool = False):
                   "conConcUBStream1", "conConcUBStream2", "conConcUBStream3", 
                   "conConcUBStream4", "conConcUBStream5", "conConcUBStream6", 
                   "conConcUBStream7", "conConcUBStream8"
-                  ]
+                  ] + balance_names
+
+    if tighten:
+        _tighten_bounds(pm, var1_names, con1_names)
 
 
     def _obj(m, unitIdx):
