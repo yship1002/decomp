@@ -1,0 +1,4 @@
+[submodule "NSPLIB"]
+	path = NSPLIB
+	url = git@github.com:yship1002/NSPLIB.git
+	branch = main
