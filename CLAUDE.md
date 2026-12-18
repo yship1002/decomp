@@ -5,7 +5,7 @@ Problem instances live in `NSPLIB/`. See `README.md`.
 
 Python env: `~/anaconda3/envs/pyomo/bin/python` (no SciPy; gurobipy and BARON available).
 
-## Branch `LLM` — custom decomposition for `EDUnits_nocp` (last worked 2026-12-15)
+## Branch `LLM` — custom decomposition for `EDUnits_nocp` (last worked 2026-12-18)
 
 ### Goal and working rules (from the user)
 - Have the LLM find cuts / strategies for `EDUnits_nocp`.
@@ -29,7 +29,7 @@ Earlier Benders / ADMM root bounds (other branch `ADMM`) were about 2,200.
     balance to the first-stage constraints (6 dof left). `tighten` shrinks y boxes by Gurobi
     LPs (`gurobipy` imported only inside `_tighten_bounds`, so the default model and the
     cluster run do not need Gurobi). Both off = same as before apart from `flowSplit`.
-- `NSPLIB/src/main.py`: `sp.source_model = pm` (keeps Params alive; `run_cz_rcf6.py` reads
+- `NSPLIB/src/main.py`: `sp.source_model = pm` (keeps Params alive; `run_cz_adapt.py` reads
   the feed data from `sto.source_model`).
 - `NSPLIB/src/instances/EDUnits_nocp_rcf6/EDUnits_nocp_rcf6.py`: the whole problem definition
   for the experiment (merged from the old `EDUnits_nocp_rcf` + `cz_rcf6.py` + constants of
@@ -38,24 +38,72 @@ Earlier Benders / ADMM root bounds (other branch `ADMM`) were about 2,200.
   `scenario_model(s, box, feed, hs)` (unit s with all its equations; `hs` = salt-price term
   h_s = (g1+g2+g3)/3 - g_s), `UBD = 85139.2`. Checked equal to the pre-merge versions
   (variables, bounds, constraints, objective).
-- `run_cz_rcf6.py [total s] [s per subproblem] [plain]`: driver. The repo's `CaoZavalaAlgo`
-  with `scenario_model` subproblems, BARON (600 s, EpsR 2e-3, EpsA 1e-6, FirstLoc 0, other
-  options default, i.e. all range reduction on), UBD given, tol 1e-2. `plain` = no h_s.
-- `cz_rcf6.sbatch`: cluster script, see below.
+- `hs_fit.py`, `run_cz_adapt.py`, `cz_adapt.sbatch`: the adaptive h_s experiment, see below.
+- Deleted on 2026-12-18 at the user's request: `run_cz_rcf6.py`, `run_full_rcf6.py`,
+  `cz_rcf6.sbatch`, `full_rcf6.sbatch`, the cluster logs and `results/h_s_note/` (notes on the
+  physics h_s). Their numbers are kept in the next section. Restore the four scripts with git.
 
-### Cluster experiment (prepared 2026-12-15, not yet submitted)
-- Repo expected at `/storage/project/r-jscott319-0/jyang872/decomp`; 8 h wall, 1 CPU, 8 GB,
-  `inferno`; branch and bound stops starting nodes after 23400 s (a node can take 1 h).
-  Conda env `pyomo-binder`; no Gurobi anywhere; `baron` must be on the PATH (the preflight
-  stops the job otherwise; add a `module load` line if BARON needs one).
-- `sbatch cz_rcf6.sbatch` = with h_s; `sbatch -Jcz_rcf6_plain --export=ALL,MODE=plain cz_rcf6.sbatch`
-  = plain objective. Each job works in `runs/<mode>_<jobid>/` so `src/*.log` files do not mix.
-- Logs as in the regular CZ method (node table on stdout, `solve.log`; per-scenario lines in
-  `lbd.log`/`bd.log`) plus one stdout line per scenario solve. No checkpoint.
-- Full-space BARON on this model (plain objective, 1 h limit, stopped by hand at 877 s):
-  LB 31942.2, UB 85139.5 (found in preprocessing), gap ~63%, bound stalled after 30 s.
-- Open: UBD 85139.2 differs from the 56848.1 below; probably flowSplit >= 0.1 and the model
-  change, not checked.
+### Earlier cluster runs (2026-12-15; scripts above deleted, numbers kept)
+CZ branch and bound on `EDUnits_nocp_rcf6`, 6 first-stage variables (rec1..3, cf1..3), UBD 85139.2
+given, BARON 600 s per subproblem, 6.5 h of nodes. Full-space BARON solves the model in 4.9 s
+(optimum 85139.47), so decomposition is not faster here.
+- plain objective: root LBD 3,755; final LBD 62,585 (gap 26.5%); 937 nodes.
+- physics h_s (salt-price term, h_s = (g1+g2+g3)/3 - g_s, g_t = minimum price of moving the salt of
+  unit t, from unit physics): root LBD 21,896; final 76,523 (gap 10.1%); 155 nodes.
+- Neither reached the 1% tolerance. Open: UBD 85139.2 differs from the 56848.1 below, probably
+  flowSplit >= 0.1 and the model change; not checked.
+
+### Adaptive h_s experiment (set up 2026-12-17/18; the cluster run is not submitted yet)
+**Question:** can the added term be learned from data alone, with no unit knowledge (alpha = 0)?
+The user wants a method that works on general problems, so no `g_t` of unit physics is used.
+**Idea.** Scenario s solves `min cost_s + (1/3) sum_t h_t - h_s` on the node box. The added terms sum
+to zero for any h, so the sum of the three BARON lower bounds is a valid node bound for any weights.
+`h_s(y) = 1e4 * sum_i (beta_si u_i + gamma_si u_i^2)`, u = y scaled to [0,1] on the ROOT box
+(12 weights per unit). Weights 0 = plain Cao & Zavala. The constraint sum_s theta_s = 0 only removes a
+redundancy (adding one function to every h_s changes nothing).
+**One round** = solve the 3 scenario subproblems globally (BARON), store a point (y, cost of unit s
+alone, without the added term) per scenario in a pool shared by all nodes, then refit the weights by
+an LP: max sum tau_s subject to tau_s <= f_k + a_s(y_k; theta) for every stored point inside the node box,
+weights within +-delta of the best weights so far (|weight| <= 20), a_s = mean h - h_s. The LP is linear
+in the weights because y_k are numbers. Its optimum is an optimistic guess, not a bound (it can exceed
+the true optimum). delta starts at 1, doubles (max 8) after an improving round, halves (min 0.05) otherwise.
+**One node** = 5 rounds. Root round 1 uses weights 0; a child starts from its parent's best weights.
+Node bound = max(best round total, parent's bound). The per-scenario bound inheritance of
+`cz_model.py:193` is NOT used (weights differ between nodes). If a scenario has no stored point in the
+box, the node stops refitting; an infeasible scenario makes the node infeasible.
+**Branch and bound** = the repo's `CaoZavalaAlgo`, only `calc_lbd` replaced. Root + 5 iterations
+(`max_iter=4`: the repo stops when its counter exceeds max_iter), UBD given, tol 1e-2.
+About 165 BARON solves and 50 small LPs, so up to ~14 h worst case (300 s limit each).
+**BARON settings** (scenario solves): MaxTime 300 s, EpsR 2e-3, EpsA 1e-6, FirstLoc 0, everything else
+default (all range reduction on); pyomo kills the process at 420 s; a failed solve counts as bound -inf.
+The LP uses BARON defaults (no Gurobi on the cluster). Subproblems are solved one after the other.
+**Files.**
+- `hs_fit.py`: `HsFit` (features, scenario solve, LP fit, `run_node`, data files).
+- `run_cz_adapt.py [rounds=5] [iterations=5] [sub s=300] [out dir=results_adapt]`.
+  `python run_cz_adapt.py 10 0 300 out` = root only with 10 rounds.
+- `cz_adapt.sbatch`: 24 h wall (queue limit not checked), 1 CPU, 8 GB, `inferno`, conda env
+  `pyomo-binder`, `baron` on the PATH (preflight stops otherwise). Works in `decomp_srun/fit_hs/adapt_<jobid>/` (outside
+  the repo) so `src/*.log` do not mix; data in `.../adapt_<jobid>/out/`; the Slurm `.out` is in
+  `decomp_srun/fit_hs/` too. Run `mkdir -p` on that folder once before the first sbatch. Override with
+  `sbatch --export=ALL,ROUNDS=10,ITERS=0 cz_adapt.sbatch`. Repo expected at
+  `/storage/project/r-jscott319-0/jyang872/decomp`. No checkpoint, but every round is appended to the
+  data files at once.
+**Data files** (`<out>/`): `rounds.csv` (one line per round of every node: three scenario bounds, total,
+best in node, LP prediction, delta, termination of each solve, seconds, points in box), `rounds.jsonl`
+(same plus weights and box), `nodes.jsonl` (one line per node), `pool.json`, `summary.json` (LBD after
+the root and after each iteration).
+**Result so far, root only, local, 10 refit rounds, 300 s limit** (script since replaced by
+`run_cz_adapt.py 10 0`): round totals 3,755 (plain), 15,219, -42,366, 15,698, -51,480, 22,397, -39,851,
+16,601, 30,089, 28,447, 18,043. Best **30,089** (physics h_s 21,896, plain 3,755, optimum 85,139). 11 of 33
+solves hit the time limit (their bounds are valid but may be low). The LP predicted 60,000 to 150,000 each
+round, far above the real bounds, because there were few points; erratic rounds. About 1 h of solving
+without two rounds with impossible timings (laptop probably asleep). LP time ~0.03 to 0.14 s each.
+**Comparison idea:** ADMM or subgradient multipliers with the same 33 global solves (3 + 3x10) at the root,
+same BARON limit. With beta only the fit is the textbook cutting-plane Lagrangian dual; the squared terms
+and the reuse of points across nodes are the new parts. Not run.
+**Not done yet.** Result of the tree run; reuse of unchanged subproblems and the interval bound for a
+change of weights; stabilizing the fit (smaller trust region, beta only, extra local-solve points).
+**Smoke test** (2 rounds, 1 iteration, 15 s limit, local): ran end to end, files written.
 
 ### Results (cost) - earlier direct-solve work
 The scripts and logs behind these numbers (`edunits_reduced.py`, `edunits_potential.py`,
