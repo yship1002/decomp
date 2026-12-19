@@ -39,8 +39,10 @@ INF = float('inf')
 
 
 class HsFit:
-    def __init__(self, feed, root, out, sub=300, rounds=5, delta0=1.0):
+    def __init__(self, feed, root, out, sub=300, rounds=5, delta0=1.0, full_nodes=10 ** 9):
         self.feed, self.root, self.sub, self.rounds, self.delta0 = feed, root, sub, rounds, delta0
+        self.acc = {}                            # node -> accepted weights (bound not below the parent's)
+        self.full_nodes = full_nodes             # nodes with index >= full_nodes: 1 solve, then 1 refit for the children
         self.out = Path(out)
         self.out.mkdir(parents=True, exist_ok=True)
         self.pool = []
@@ -120,7 +122,10 @@ class HsFit:
         theta, centre, predicted = theta0, theta0, None
         best, best_theta, best_round, delta = -INF, theta0, 0, self.delta0
         total_wall = 0.0
-        for r in range(1, self.rounds + 1):
+        late = node >= self.full_nodes
+        rounds = 1 if late else self.rounds
+        child_theta = None
+        for r in range(1, rounds + 1):
             print(f'node {node} round {r}', flush=True)
             lbs, terms, times = [], [], []
             for s in S:
@@ -141,28 +146,36 @@ class HsFit:
                    'sec': times, 'points_in_box': n_in, 'theta': theta, 'lp_sec': None}
             lp_sec = None
             stop = total == INF
-            if r < self.rounds and not stop:
+            if (r < rounds or late) and not stop:
                 pts = self.points_in(box)
                 if {k['s'] for k in pts} != set(S):  # a scenario has no stored point in this box
                     print('    a scenario has no stored point in the box: no refit', flush=True)
                     stop = True
                 else:
+                    if late and total < parent_lbd:   # update worse than the parent: discard it, refit from the accepted weights
+                        centre = self.acc.get(parent, theta0)
+                        print('    bound below the parent: weight update discarded', flush=True)
                     t0 = time.time()
                     theta, predicted = self.fit(pts, centre, delta)
                     lp_sec = time.time() - t0
                     row['lp_sec'] = lp_sec
+                    if late: child_theta = theta     # refit weights, passed to the children, not solved here
             self._write_round(row)
             print(f'  node {node} round {r}: bound {total:11.1f}  best in node {best:11.1f}'
                   f'  delta {delta:g}  points in box {n_in}', flush=True)
             if stop:
                 break
         node_lbd = max(best, parent_lbd)
+        accepted = best >= parent_lbd           # else this node's weights are discarded: keep the parent's accepted ones
+        acc_theta = best_theta if accepted else self.acc.get(parent, theta0)
+        self.acc[node] = acc_theta
+        if not late and child_theta is None: child_theta = acc_theta
         with open(self.out / 'nodes.jsonl', 'a') as f:
             f.write(json.dumps({'node': node, 'parent': parent, 'box': box, 'parent_lbd': parent_lbd,
                                 'best_round_total': best, 'best_round': best_round, 'node_lbd': node_lbd,
                                 'theta': best_theta, 'solve_sec': total_wall}) + '\n')
         (self.out / 'pool.json').write_text(json.dumps(self.pool))
-        return best, best_theta, node_lbd, total_wall
+        return best, (child_theta if child_theta is not None else acc_theta), node_lbd, total_wall
 
     def _write_round(self, row):
         with open(self.out / 'rounds.jsonl', 'a') as f:

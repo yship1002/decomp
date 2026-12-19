@@ -11,6 +11,7 @@ parent's bound. Per-scenario bound inheritance is NOT used (the weights differ b
 Run:  python run_cz_adapt.py [rounds per node] [B&B iterations after the root] [seconds per subproblem] [out dir]
       python run_cz_adapt.py 5 5 300 results_adapt     5 rounds per node, root + 5 iterations
       python run_cz_adapt.py 10 0 300 results_root     root node only, 10 rounds
+      python run_cz_adapt.py 5 30 300 out 5            first 5 iterations 5 rounds per node, later nodes 1 solve + 1 refit
 Output: <out dir>/rounds.csv (one line per round of every node), rounds.jsonl (same with weights),
         nodes.jsonl (one line per node), pool.json (stored points), summary.json.
 """
@@ -26,6 +27,7 @@ from hs_fit import HsFit, ZERO
 UBD = c.UBD
 arg = lambda i, default: type(default)(sys.argv[i]) if len(sys.argv) > i else default
 ROUNDS, ITERS, SUB, OUT = arg(1, 5), arg(2, 5), arg(3, 300), arg(4, 'results_adapt')
+FULL_ITERS = arg(5, ITERS)                         # iterations with ROUNDS rounds per node; later nodes: 1 solve + 1 refit
 TOTAL = 10 ** 9                                    # soft limit (s) for starting a new iteration
 
 
@@ -64,7 +66,8 @@ def main():
     m = AdaptModel.from_sto_m(sto)
     m.y_bound = {k: list(v) for k, v in root.items()}
     m.build()
-    fitter = HsFit(feed, root, OUT, sub=SUB, rounds=ROUNDS)
+    fitter = HsFit(feed, root, OUT, sub=SUB, rounds=ROUNDS,
+                   full_nodes=1 + 2 * FULL_ITERS)   # root + 2 children per iteration
     alg = AdaptAlgo(m, fitter, solver='baron')
     print(f'adaptive h_s; {ROUNDS} rounds per node; {ITERS} iterations after the root; UBD {UBD}; '
           f'{SUB} s per subproblem; output {OUT}', flush=True)

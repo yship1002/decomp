@@ -4,7 +4,7 @@
 #SBATCH -N1 --ntasks-per-node=1
 #SBATCH --cpus-per-task=1             # sequential: one BARON solve at a time
 #SBATCH --mem-per-cpu=8G
-#SBATCH -t24:00:00                    # 5 rounds x 3 solves x (root + 10 child nodes) = 165 solves, each <= 300 s
+#SBATCH -t24:00:00                    # root: 5 rounds x 3 solves (~0.6 h); every other node 3 solves, <= 900 s
 #SBATCH -qinferno
 #SBATCH --signal=TERM@60
 #SBATCH --output=/storage/project/r-jscott319-0/jyang872/decomp_srun/fit_hs/%x_%j.out
@@ -17,7 +17,8 @@
 # Nothing is checkpointed, but every round is appended to the data files as soon as it is done, so
 # a job cut by the wall time still leaves rounds.csv, rounds.jsonl, nodes.jsonl and pool.json.
 #
-#   sbatch cz_adapt.sbatch                                  # 5 rounds per node, root + 5 iterations
+#   sbatch cz_adapt.sbatch                                  # root 5 rounds, every other node 1 solve + 1 refit,
+#                                                           # 30 iterations in total
 #   sbatch --export=ALL,ROUNDS=10,ITERS=0 cz_adapt.sbatch   # root node only, 10 rounds
 #
 # Once, on a login node (Slurm does not create the output folder; without it the job writes nothing):
@@ -27,7 +28,9 @@
 set -eo pipefail
 
 ROUNDS=${ROUNDS:-5}                   # rounds per first-stage node (the first uses the parent's weights)
-ITERS=${ITERS:-5}                     # branch-and-bound iterations after the root
+ITERS=${ITERS:-30}                    # branch-and-bound iterations after the root
+FULL_ITERS=${FULL_ITERS:-0}           # iterations whose nodes get ROUNDS rounds (0 = only the root); later nodes: 1 solve, weights refit once,
+                                      # an update whose bound is below the parent's is discarded
 SUB_SECONDS=${SUB_SECONDS:-300}       # BARON time limit per subproblem (pyomo kills the process at +120 s)
 CODE=/storage/project/r-jscott319-0/jyang872/decomp
 OUTROOT=/storage/project/r-jscott319-0/jyang872/decomp_srun/fit_hs     # all output of the job goes here
@@ -42,7 +45,7 @@ export PYTHONUNBUFFERED=1
 RUN=$OUTROOT/adapt_${SLURM_JOB_ID}
 mkdir -p "$RUN/src"
 cd "$RUN"
-echo "run folder $RUN; rounds $ROUNDS; iterations $ITERS; subproblem limit $SUB_SECONDS s"
+echo "run folder $RUN; rounds $ROUNDS; iterations $ITERS (full refit in first $FULL_ITERS); subproblem limit $SUB_SECONDS s"
 
 # fail early if the solver or a file is missing
 python - <<'PY'
@@ -56,4 +59,4 @@ print('feed and root box:', p.feed_and_root(sto.source_model, sto.y_bound))
 print('preflight ok')
 PY
 
-python "$CODE/run_cz_adapt.py" $ROUNDS $ITERS $SUB_SECONDS "$RUN/out"
+python "$CODE/run_cz_adapt.py" $ROUNDS $ITERS $SUB_SECONDS "$RUN/out" $FULL_ITERS
