@@ -152,3 +152,16 @@ cost minimised over membrane width (closed form, proportional to flow).
 2. Design the part that adds the network back to close 54320 -> 56848, one unit at a time.
 3. Test on a larger network (10-20 units) to see how the gap grows.
 4. Certify the unit cut with one global solve of the 3-variable subproblem.
+
+### Cluster tree run of adaptive h_s (job 17339793, 2026-12-18/19, data in `fit_hs/`)
+Root 5 rounds, later nodes 1 solve + 1 refit, 30 iterations, 61 nodes, 5.4 h, 300 s limit.
+LBD 11,675 (root) -> 55,965, gap 34.3% (old runs, 6.5 h: plain 62,585, physics h_s 76,523).
+61% of solve time was in solves that hit the limit. Local check with weights 0 on 8 of its boxes:
+learned h_s higher on 7 (e.g. 63,812 vs 11,361). So better per box, but too slow per node.
+The full-space optimum lies in an open leaf with bound 60,996 (no contradiction).
+**2026-12-19:** the trust region (delta) in `hs_fit.py` is replaced by a squared penalty mu/2 |theta - centre|^2
+(mu0 = 2, `MU0` in the sbatch; rules in the `hs_fit.py` header). The text above about delta is the old version.
+Smoke test only (3 rounds, 20 s); no real run yet. The no-penalty "ceiling" LP is not implemented.
+Later the same day: the root has its own round count (`ROUNDS`, default 10); every other node runs
+`CHILD_ROUNDS` (default 2); `FULL_ITERS` now defaults to `ITERS`. Args of `run_cz_adapt.py`: rounds,
+iterations, sub s, out, full iterations, mu0, child rounds.

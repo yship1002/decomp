@@ -4,7 +4,7 @@
 #SBATCH -N1 --ntasks-per-node=1
 #SBATCH --cpus-per-task=1             # sequential: one BARON solve at a time
 #SBATCH --mem-per-cpu=8G
-#SBATCH -t24:00:00                    # root: 5 rounds x 3 solves (~0.6 h); every other node 3 solves, <= 900 s
+#SBATCH -t24:00:00                    # root 10 rounds, 60 other nodes 2 rounds, 3 solves each: about 11 h expected
 #SBATCH -qinferno
 #SBATCH --signal=TERM@60
 #SBATCH --output=/storage/project/r-jscott319-0/jyang872/decomp_srun/fit_hs/%x_%j.out
@@ -12,14 +12,15 @@
 #SBATCH --mail-user=jyang872@gatech.edu
 
 # Cao & Zavala branch and bound on EDUnits_nocp_rcf6 with the data-driven h_s (alpha = 0), see hs_fit.py.
-# Every first-stage node runs ROUNDS rounds (3 BARON solves + 1 small LP each); the children start from
-# the parent's best weights; the node bound is the best round (and at least the parent's bound).
+# The root runs ROUNDS rounds and every other node CHILD_ROUNDS rounds (3 BARON solves + 1 small QP
+# each); the children start from the parent's best weights; the node bound is the best round (and at
+# least the parent's bound).
 # Nothing is checkpointed, but every round is appended to the data files as soon as it is done, so
 # a job cut by the wall time still leaves rounds.csv, rounds.jsonl, nodes.jsonl and pool.json.
 #
-#   sbatch cz_adapt.sbatch                                  # root 5 rounds, every other node 1 solve + 1 refit,
+#   sbatch cz_adapt.sbatch                                  # root 10 rounds, every other node 2 rounds,
 #                                                           # 30 iterations in total
-#   sbatch --export=ALL,ROUNDS=10,ITERS=0 cz_adapt.sbatch   # root node only, 10 rounds
+#   sbatch --export=ALL,ITERS=0,ROUNDS=30 cz_adapt.sbatch   # root node only, 30 rounds
 #
 # Once, on a login node (Slurm does not create the output folder; without it the job writes nothing):
 #   mkdir -p /storage/project/r-jscott319-0/jyang872/decomp_srun/fit_hs
@@ -27,11 +28,13 @@
 # BARON must be reachable as `baron`; the preflight below stops the job if not.
 set -eo pipefail
 
-ROUNDS=${ROUNDS:-5}                   # rounds per first-stage node (the first uses the parent's weights)
+ROUNDS=${ROUNDS:-10}                  # rounds of the root node
+CHILD_ROUNDS=${CHILD_ROUNDS:-2}       # rounds of every other node (the first uses the parent's weights)
 ITERS=${ITERS:-30}                    # branch-and-bound iterations after the root
-FULL_ITERS=${FULL_ITERS:-0}           # iterations whose nodes get ROUNDS rounds (0 = only the root); later nodes: 1 solve, weights refit once,
+FULL_ITERS=${FULL_ITERS:-$ITERS}      # iterations whose nodes get CHILD_ROUNDS rounds; later nodes: 1 solve, weights refit once,
                                       # an update whose bound is below the parent's is discarded
 SUB_SECONDS=${SUB_SECONDS:-300}       # BARON time limit per subproblem (pyomo kills the process at +120 s)
+MU0=${MU0:-2}                          # starting penalty on moving the weights (adapted during the run, see hs_fit.py)
 CODE=/storage/project/r-jscott319-0/jyang872/decomp
 OUTROOT=/storage/project/r-jscott319-0/jyang872/decomp_srun/fit_hs     # all output of the job goes here
 
@@ -45,7 +48,7 @@ export PYTHONUNBUFFERED=1
 RUN=$OUTROOT/adapt_${SLURM_JOB_ID}
 mkdir -p "$RUN/src"
 cd "$RUN"
-echo "run folder $RUN; rounds $ROUNDS; iterations $ITERS (full refit in first $FULL_ITERS); subproblem limit $SUB_SECONDS s"
+echo "run folder $RUN; root rounds $ROUNDS, child rounds $CHILD_ROUNDS; iterations $ITERS (full refit in first $FULL_ITERS); subproblem limit $SUB_SECONDS s; mu0 $MU0"
 
 # fail early if the solver or a file is missing
 python - <<'PY'
@@ -59,4 +62,4 @@ print('feed and root box:', p.feed_and_root(sto.source_model, sto.y_bound))
 print('preflight ok')
 PY
 
-python "$CODE/run_cz_adapt.py" $ROUNDS $ITERS $SUB_SECONDS "$RUN/out" $FULL_ITERS
+python "$CODE/run_cz_adapt.py" $ROUNDS $ITERS $SUB_SECONDS "$RUN/out" $FULL_ITERS $MU0 $CHILD_ROUNDS
