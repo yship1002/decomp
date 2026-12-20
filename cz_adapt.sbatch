@@ -12,7 +12,7 @@
 #SBATCH --mail-user=jyang872@gatech.edu
 
 # Cao & Zavala branch and bound on EDUnits_nocp_rcf6 with the data-driven h_s (alpha = 0), see hs_fit.py.
-# The root runs ROUNDS rounds and every other node CHILD_ROUNDS rounds (3 BARON solves + 1 small QP
+# The root runs ROUNDS rounds and every other node CHILD_ROUNDS rounds (3 BARON solves + 1 small LP
 # each); the children start from the parent's best weights; the node bound is the best round (and at
 # least the parent's bound).
 # Nothing is checkpointed, but every round is appended to the data files as soon as it is done, so
@@ -33,8 +33,8 @@ CHILD_ROUNDS=${CHILD_ROUNDS:-2}       # rounds of every other node (the first us
 ITERS=${ITERS:-30}                    # branch-and-bound iterations after the root
 FULL_ITERS=${FULL_ITERS:-$ITERS}      # iterations whose nodes get CHILD_ROUNDS rounds; later nodes: 1 solve, weights refit once,
                                       # an update whose bound is below the parent's is discarded
-SUB_SECONDS=${SUB_SECONDS:-300}       # BARON time limit per subproblem (pyomo kills the process at +120 s)
-MU0=${MU0:-2}                          # starting penalty on moving the weights (adapted during the run, see hs_fit.py)
+SUB_SECONDS=${SUB_SECONDS:-480}       # BARON time limit per subproblem (pyomo kills the process at +120 s)
+DELTA0=${DELTA0:-1}                    # trust region each node starts with (adapted within the node, see hs_fit.py)
 CODE=/storage/project/r-jscott319-0/jyang872/decomp
 OUTROOT=/storage/project/r-jscott319-0/jyang872/decomp_srun/fit_hs     # all output of the job goes here
 
@@ -48,7 +48,7 @@ export PYTHONUNBUFFERED=1
 RUN=$OUTROOT/adapt_${SLURM_JOB_ID}
 mkdir -p "$RUN/src"
 cd "$RUN"
-echo "run folder $RUN; root rounds $ROUNDS, child rounds $CHILD_ROUNDS; iterations $ITERS (full refit in first $FULL_ITERS); subproblem limit $SUB_SECONDS s; mu0 $MU0"
+echo "run folder $RUN; root rounds $ROUNDS, child rounds $CHILD_ROUNDS; iterations $ITERS (full refit in first $FULL_ITERS); subproblem limit $SUB_SECONDS s; delta0 $DELTA0"
 
 # fail early if the solver or a file is missing
 python - <<'PY'
@@ -62,4 +62,4 @@ print('feed and root box:', p.feed_and_root(sto.source_model, sto.y_bound))
 print('preflight ok')
 PY
 
-python "$CODE/run_cz_adapt.py" $ROUNDS $ITERS $SUB_SECONDS "$RUN/out" $FULL_ITERS $MU0 $CHILD_ROUNDS
+python "$CODE/run_cz_adapt.py" $ROUNDS $ITERS $SUB_SECONDS "$RUN/out" $FULL_ITERS $DELTA0 $CHILD_ROUNDS

@@ -8,7 +8,7 @@ subproblems with BARON, refit the weights by LP). Round 1 of the root uses weigh
 child starts from its parent's best weights. The node bound is the best round total, and at least the
 parent's bound. Per-scenario bound inheritance is NOT used (the weights differ between nodes).
 
-Run:  python run_cz_adapt.py [root rounds] [B&B iterations after the root] [seconds per subproblem] [out dir] [full iterations] [mu0] [child rounds]
+Run:  python run_cz_adapt.py [root rounds] [B&B iterations after the root] [seconds per subproblem] [out dir] [full iterations] [delta0] [child rounds]
       python run_cz_adapt.py 5 5 300 results_adapt     5 root rounds, 2 per child, root + 5 iterations
       python run_cz_adapt.py 10 0 300 results_root     root node only, 10 rounds
       python run_cz_adapt.py 5 30 300 out 5            first 5 iterations 2 rounds per child, later nodes 1 solve + 1 refit
@@ -26,8 +26,8 @@ from hs_fit import HsFit, ZERO
 
 UBD = c.UBD
 arg = lambda i, default: type(default)(sys.argv[i]) if len(sys.argv) > i else default
-ROUNDS, ITERS, SUB, OUT = arg(1, 10), arg(2, 5), arg(3, 300), arg(4, 'results_adapt')
-MU0 = arg(6, 2.0)                                  # starting penalty on moving the weights (see hs_fit.py)
+ROUNDS, ITERS, SUB, OUT = arg(1, 10), arg(2, 5), arg(3, 480), arg(4, 'results_adapt')
+DELTA0 = arg(6, 1.0)                               # trust region each node starts with (see hs_fit.py)
 CHILD_ROUNDS = arg(7, 2)                           # rounds of every node after the root (ROUNDS is the root's)
 FULL_ITERS = arg(5, ITERS)                         # iterations with CHILD_ROUNDS rounds per node; later nodes: 1 solve + 1 refit
 TOTAL = 10 ** 9                                    # soft limit (s) for starting a new iteration
@@ -68,7 +68,7 @@ def main():
     m = AdaptModel.from_sto_m(sto)
     m.y_bound = {k: list(v) for k, v in root.items()}
     m.build()
-    fitter = HsFit(feed, root, OUT, sub=SUB, rounds=ROUNDS, child_rounds=CHILD_ROUNDS, mu0=MU0,
+    fitter = HsFit(feed, root, OUT, sub=SUB, rounds=ROUNDS, child_rounds=CHILD_ROUNDS, delta0=DELTA0,
                    full_nodes=1 + 2 * FULL_ITERS)   # root + 2 children per iteration
     alg = AdaptAlgo(m, fitter, solver='baron')
     print(f'adaptive h_s; {ROUNDS} rounds at the root, {CHILD_ROUNDS} per later node; {ITERS} iterations after the root; UBD {UBD}; '
@@ -76,7 +76,7 @@ def main():
     t0 = time.time()
     # max_iter = ITERS - 1: the repo stops when its iteration counter exceeds max_iter
     alg.solve(max_iter=ITERS - 1, max_time=TOTAL, tol=1e-2, ubd_provided=UBD)
-    summary = {'rounds': ROUNDS, 'child_rounds': CHILD_ROUNDS, 'iterations': ITERS, 'sub_seconds': SUB, 'ubd': UBD, 'mu0': MU0,
+    summary = {'rounds': ROUNDS, 'child_rounds': CHILD_ROUNDS, 'iterations': ITERS, 'sub_seconds': SUB, 'ubd': UBD, 'delta0': DELTA0,
                'lbd_after_each_iteration': list(alg.res.lbds), 'wall_seconds': time.time() - t0}
     open(f'{OUT}/summary.json', 'w').write(json.dumps(summary, indent=1))
     print('lower bound after the root and after each iteration:', summary['lbd_after_each_iteration'])

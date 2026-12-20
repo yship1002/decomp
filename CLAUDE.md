@@ -165,3 +165,17 @@ Smoke test only (3 rounds, 20 s); no real run yet. The no-penalty "ceiling" LP i
 Later the same day: the root has its own round count (`ROUNDS`, default 10); every other node runs
 `CHILD_ROUNDS` (default 2); `FULL_ITERS` now defaults to `ITERS`. Args of `run_cz_adapt.py`: rounds,
 iterations, sub s, out, full iterations, mu0, child rounds.
+
+### Cluster run with the squared penalty (job 17365668, 2026-12-19, data in `fit_hs/`)
+Root 10 rounds, 2 per later node, 30 iterations, 61 nodes, 5.8 h, mu0 2. LBD 16,352 (root) -> **32,363**,
+gap 62.0% (first adaptive run 55,965; plain 62,585; physics h_s 76,523). 25 of 363 solves hit the limit
+(36% of solve time). Weights barely moved: median largest change per refit 0.024, leaf weights all below 1;
+the LP predicted the child round-2 bound within 1% in 43 of 44 cases. Likely cause (not tested): mu too
+high (up to 64), partly raised by time-limited solves making a bound look worse.
+
+### 2026-12-19/20: back to the trust region, combined objective
+`hs_fit.py` again uses the trust region (delta0 = 1 in every node; `DELTA0` in the sbatch, arg 6 of
+`run_cz_adapt.py`), not the squared penalty. The added term is now built with like terms combined
+(`HsFit.added_term`): same function, BARON faster on 3 test subproblems (one solved that the old form
+could not). Completing the square on top gave no clear gain. Local root with mu fixed at 0.25 (old
+form): best 23,603. No full run of the current code yet.
