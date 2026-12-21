@@ -27,7 +27,7 @@ from hs_fit import HsFit, ZERO
 
 UBD = c.UBD
 arg = lambda i, default: type(default)(sys.argv[i]) if len(sys.argv) > i else default
-ROUNDS, ITERS, SUB, OUT = arg(1, 10), arg(2, 5), arg(3, 60), arg(4, 'results_adapt')
+ROUNDS, ITERS, SUB, OUT = arg(1, 10), arg(2, 10 ** 6), arg(3, 60), arg(4, 'results_adapt')
 DELTA0 = arg(6, 1.0)                               # trust region each node starts with (see hs_fit.py)
 CHILD_ROUNDS = arg(7, 2)                           # rounds of every node after the root (ROUNDS is the root's)
 FULL_ITERS = arg(5, 0)                             # iterations with CHILD_ROUNDS rounds per node; later nodes: 1 solve + 1 refit

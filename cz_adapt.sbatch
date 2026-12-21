@@ -4,7 +4,7 @@
 #SBATCH -N1 --ntasks-per-node=1
 #SBATCH --cpus-per-task=1             # sequential: one BARON solve at a time
 #SBATCH --mem-per-cpu=8G
-#SBATCH -t24:00:00                    # root 10 rounds, 60 other nodes 1 round, 3 solves each, 60 s limit: under 4 h
+#SBATCH -t8:00:00                     # stops at a 1% gap or here; about 3 min per iteration, so about 150 iterations
 #SBATCH -qinferno
 #SBATCH --signal=TERM@60
 #SBATCH --output=/storage/project/r-jscott319-0/jyang872/decomp_srun/fit_hs/%x_%j.out
@@ -19,7 +19,7 @@
 # a job cut by the wall time still leaves rounds.csv, rounds.jsonl, nodes.jsonl and pool.json.
 #
 #   sbatch cz_adapt.sbatch                                  # root 10 rounds, every other node 1 solve + 1 refit,
-#                                                           # 30 iterations in total
+#                                                           # until the gap is 1%
 #   sbatch --export=ALL,ITERS=0,ROUNDS=30 cz_adapt.sbatch   # root node only, 30 rounds
 #
 # Once, on a login node (Slurm does not create the output folder; without it the job writes nothing):
@@ -30,7 +30,7 @@ set -eo pipefail
 
 ROUNDS=${ROUNDS:-10}                  # rounds of the root node
 CHILD_ROUNDS=${CHILD_ROUNDS:-2}       # rounds of every other node (the first uses the parent's weights)
-ITERS=${ITERS:-30}                    # branch-and-bound iterations after the root
+ITERS=${ITERS:-1000000}               # cap on branch-and-bound iterations; so large that the 1% gap or the wall time stops the job
 FULL_ITERS=${FULL_ITERS:-0}           # iterations whose nodes get CHILD_ROUNDS rounds; later nodes: 1 solve, weights refit once,
                                       # an update whose bound is below the parent's is discarded
 SUB_SECONDS=${SUB_SECONDS:-60}        # BARON time limit per subproblem (pyomo kills the process at +120 s)
