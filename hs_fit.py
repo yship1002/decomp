@@ -17,7 +17,7 @@ Every solve stores a point (y, cost of unit s alone) in one pool that is shared 
 Every round is written to <out>/rounds.jsonl and <out>/rounds.csv, every node to <out>/nodes.jsonl,
 the pool to <out>/pool.json.
 
-BARON settings of the scenario solves: MaxTime = sub (480 s), EpsR 2e-3, EpsA 1e-6, FirstLoc 0,
+BARON settings of the scenario solves: MaxTime = sub (60 s), EpsR 2e-3, EpsA 1e-6, FirstLoc 0,
 everything else default (all range reduction on); pyomo kills the process after sub + 120 s.
 The refit is a small LP (BARON default options):
     max  sum_s tau_s,   each weight within +-delta of the best weights so far
@@ -41,7 +41,7 @@ INF = float('inf')
 
 
 class HsFit:
-    def __init__(self, feed, root, out, sub=480, rounds=10, child_rounds=2, delta0=1.0, full_nodes=10 ** 9):
+    def __init__(self, feed, root, out, sub=60, rounds=10, child_rounds=2, delta0=1.0, full_nodes=10 ** 9):
         self.feed, self.root, self.sub, self.rounds, self.delta0 = feed, root, sub, rounds, delta0
         self.child_rounds = child_rounds         # rounds of every node after the root
         self.acc = {}                            # node -> accepted weights (bound not below the parent's)
